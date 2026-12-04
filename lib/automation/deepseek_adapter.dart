@@ -27,6 +27,16 @@ class DeepSeekAdapter implements PromptAdapter {
 
   @override
   Future<String> runPrompt(String tabId, String prompt) async {
+    final composerReady = await _automation.waitForSelector(
+      tabId,
+      _editorSelectors.join(', '),
+      timeout: const Duration(seconds: 30),
+    );
+    if (!composerReady) {
+      throw TimeoutException(
+        'DeepSeek composer was not ready within 30 seconds. Check login state and browser rules.',
+      );
+    }
     final before = await _readAssistantSnapshot(tabId);
     final submitted = await _automation.evaluate(tabId, '''
       (() => {

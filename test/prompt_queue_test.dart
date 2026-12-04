@@ -135,6 +135,26 @@ void main() {
       guarded.dispose();
     });
 
+    test(
+      'does not send to a different website after before-prompt rules',
+      () async {
+        var host = 'chat.deepseek.com';
+        final guarded = PromptQueue(
+          adapterForTab: (_) => adapter,
+          uriForTab: (_) => Uri.parse('https://$host/'),
+          beforePrompt: (_) async {
+            host = 'example.com';
+          },
+        );
+        final task = guarded.enqueue('tab-navigated', 'do not send elsewhere');
+        await guarded.waitForIdle('tab-navigated');
+        expect(task.status, TaskStatus.failed);
+        expect(task.error, contains('navigated away'));
+        expect(adapter.received, isEmpty);
+        guarded.dispose();
+      },
+    );
+
     test('records unsupported websites as failed tasks', () async {
       final unsupported = PromptQueue(
         adapterForTab: (_) => adapter,

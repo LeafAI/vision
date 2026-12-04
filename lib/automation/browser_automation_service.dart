@@ -90,7 +90,11 @@ class BrowserAutomationService {
   }) async {
     final deadline = DateTime.now().add(timeout);
     while (DateTime.now().isBefore(deadline)) {
-      if (_tabs.controllerFor(tabId) == null) return false;
+      if (_tabs.tabById(tabId) == null) return false;
+      if (_tabs.controllerFor(tabId) == null) {
+        await Future<void>.delayed(pollInterval);
+        continue;
+      }
       if (await hasElement(tabId, selector)) return true;
       await Future<void>.delayed(pollInterval);
     }

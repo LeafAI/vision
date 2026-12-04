@@ -94,6 +94,12 @@ class PromptQueue extends ChangeNotifier {
         );
       }
       await beforePrompt?.call(task.tabId);
+      final currentUri = uriForTab(task.tabId);
+      if (currentUri == null || currentUri.host != uri.host) {
+        throw StateError(
+          'The browser tab navigated away before this instruction could be sent.',
+        );
+      }
       for (var attempt = 0; attempt < 2; attempt++) {
         task.attempts = attempt + 1;
         if (await adapter.isContextLimitReached(task.tabId)) {

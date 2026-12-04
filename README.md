@@ -10,7 +10,7 @@ Vision is a Flutter desktop browser built around a simple idea: each browser tab
 - A JavaScript automation API for selector-based clicks, filling, reading text, waiting for elements, and evaluating page scripts.
 - JSON rules scoped to hosts, optional path prefixes, and page-load / before-prompt triggers.
 - FIFO prompt queues per tab; different tabs can execute independently.
-- Initial DeepSeek adapter for prompt submission, response-stability detection, context-limit detection, and new-session handoff.
+- Initial DeepSeek adapter for waiting on the composer, prompt submission, response-stability detection, context-limit detection, and new-session handoff.
 
 ## Requirements
 
