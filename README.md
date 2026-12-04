@@ -62,7 +62,7 @@ The cross-platform WebView dependency is an actively maintained community fork o
 
 - DeepSeek's composer, response, and session controls use fallback DOM selectors and accessible labels. DeepSeek can change its DOM; built-in selectors currently use conservative fallbacks, while user rules can add readiness checks and page-specific actions.
 - Context handoff currently carries a bounded history of completed prompts and responses. It is not yet an LLM-generated semantic summary.
-- Tabs and queued tasks are not yet restored after application restart. Durable queue recovery, per-site permission policies, downloads, and richer rule management are follow-up work.
+- Browser tabs and instruction history are restored from local application preferences. Restored pending instructions remain paused until the user resumes them; work that was in flight at shutdown is marked interrupted to avoid silently duplicating a submission.
 - Response completion uses assistant DOM text and a stability window. Validate it against live DeepSeek sessions before unattended use.
 
 ## Build a macOS installer
@@ -78,3 +78,9 @@ make pkg
 The output is `dist/vision_1.0.0_darwin.pkg` (the version is read from `pubspec.yaml`). The app bundle targets macOS 12.0 or newer. Inspect it with `make verify`, or install it with `make install`. To build only the Release app bundle, run `make macos`.
 
 The package is currently unsigned, matching the local-development package workflow used by Commander. It is suitable for local testing but is not a Developer ID–signed or notarized public release.
+
+## Session recovery and local data
+
+Open tabs, their last HTTP(S) URLs, and recent instruction history are saved locally and restored at the next launch. Pending tasks are deliberately not sent automatically after a restart: press **Resume** in the affected tab's queue. A task that was running when the app stopped is marked **Paused**; retrying it is an explicit action because the website may already have received it. Up to 50 recent completed/failed tasks are retained per saved session; completed responses are available for future context handoff.
+
+Session data is stored using the operating system's application-preferences storage through `shared_preferences`; it is local to the current user profile but is not encrypted by Vision. Prompts, responses, and URLs may contain sensitive data, so use an appropriately protected OS account. URL-embedded username/password credentials are removed before a URL is saved.

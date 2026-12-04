@@ -1,0 +1,121 @@
+import 'dart:convert';
+
+import 'package:shared_preferences/shared_preferences.dart';
+
+import '../automation/prompt_queue.dart';
+import '../models/browser_tab.dart';
+
+const _sessionPreferenceKey = 'vision.browser.session.v1';
+
+class BrowserSession {
+  const BrowserSession({
+    required this.tabs,
+    required this.activeTabId,
+    required this.tasks,
+  });
+
+  final List<BrowserTab> tabs;
+  final String? activeTabId;
+  final List<AutomationTask> tasks;
+
+  Map<String, dynamic> toJson() => {
+    'version': 1,
+    'tabs': tabs.map((tab) => tab.toSessionJson()).toList(),
+    'activeTabId': activeTabId,
+    'tasks': tasks.map((task) => task.toJson()).toList(),
+  };
+
+  factory BrowserSession.fromJson(Map<String, dynamic> json) {
+    if (json['version'] != 1) {
+      throw const FormatException('Unsupported browser session version.');
+    }
+    final rawTabs = json['tabs'];
+    final rawTasks = json['tasks'];
+    if (rawTabs is! List || rawTasks is! List) {
+      throw const FormatException('Invalid browser session structure.');
+    }
+
+    final tabs = rawTabs
+        .whereType<Map>()
+        .map(
+          (tab) => BrowserTab.fromSessionJson(Map<String, dynamic>.from(tab)),
+        )
+        .toList();
+    final tabIds = tabs.map((tab) => tab.id).toSet();
+    final tasks = rawTasks
+        .whereType<Map>()
+        .map((task) => AutomationTask.fromJson(Map<String, dynamic>.from(task)))
+        .where((task) => tabIds.contains(task.tabId))
+        .toList();
+    final activeTabId = json['activeTabId'];
+
+    return BrowserSession(
+      tabs: tabs,
+      activeTabId: activeTabId is String && tabIds.contains(activeTabId)
+          ? activeTabId
+          : tabs.lastOrNull?.id,
+      tasks: tasks,
+    );
+  }
+}
+
+/// Stores only local browser session state. Persisted queued instructions are
+/// restored paused so an app restart can never silently submit a prompt again.
+class BrowserSessionStore {
+  Future<BrowserSession?> load() async {
+    final preferences = await SharedPreferences.getInstance();
+    final encoded = preferences.getString(_sessionPreferenceKey);
+    if (encoded == null || encoded.isEmpty) return null;
+    final decoded = jsonDecode(encoded);
+    if (decoded is! Map<String, dynamic>) {
+      throw const FormatException('Browser session must be a JSON object.');
+    }
+    return BrowserSession.fromJson(decoded);
+  }
+
+  Future<void> save(BrowserSession session) async {
+    final preferences = await SharedPreferences.getInstance();
+    final tabs = session.tabs.toList();
+    final tabIds = tabs.map((tab) => tab.id).toSet();
+    final pending = session.tasks
+        .where((task) => tabIds.contains(task.tabId))
+        .where(
+          (task) =>
+              task.status == TaskStatus.queued ||
+              task.status == TaskStatus.running ||
+              task.status == TaskStatus.interrupted,
+        )
+        .toList();
+    final terminal = session.tasks
+        .where((task) => tabIds.contains(task.tabId))
+        .where(
+          (task) =>
+              task.status == TaskStatus.completed ||
+              task.status == TaskStatus.failed,
+        )
+        .toList();
+    // Retain recent history for context handoff without allowing the session
+    // preference to grow without bound. Never trim pending instructions.
+    final retainedTasks = [
+      ...terminal.skip(terminal.length > 50 ? terminal.length - 50 : 0),
+      ...pending,
+    ];
+    final boundedSession = BrowserSession(
+      tabs: tabs,
+      activeTabId: tabIds.contains(session.activeTabId)
+          ? session.activeTabId
+          : tabs.lastOrNull?.id,
+      tasks: retainedTasks,
+    );
+    final saved = await preferences.setString(
+      _sessionPreferenceKey,
+      jsonEncode(boundedSession.toJson()),
+    );
+    if (!saved) throw StateError('The browser session could not be saved.');
+  }
+
+  Future<void> clear() async {
+    final preferences = await SharedPreferences.getInstance();
+    await preferences.remove(_sessionPreferenceKey);
+  }
+}

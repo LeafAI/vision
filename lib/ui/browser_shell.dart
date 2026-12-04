@@ -10,6 +10,7 @@ import '../automation/deepseek_adapter.dart';
 import '../automation/prompt_queue.dart';
 import '../browser/browser_tab_manager.dart';
 import '../models/browser_tab.dart';
+import '../persistence/browser_session_store.dart';
 
 class BrowserShell extends StatefulWidget {
   const BrowserShell({super.key});
@@ -24,8 +25,12 @@ class _BrowserShellState extends State<BrowserShell> {
   late final PromptQueue _queue;
   late final BrowserRuleStore _ruleStore;
   late final BrowserRuleEngine _ruleEngine;
+  late final BrowserSessionStore _sessionStore;
   final TextEditingController _addressController = TextEditingController();
   final TextEditingController _promptController = TextEditingController();
+  Timer? _sessionSaveTimer;
+  Future<void> _sessionSaveTail = Future<void>.value();
+  bool _sessionReady = false;
   List<BrowserRule> _rules = [];
   String? _notice;
   String? _lastSyncedTabId;
@@ -34,11 +39,12 @@ class _BrowserShellState extends State<BrowserShell> {
   @override
   void initState() {
     super.initState();
-    _tabs = BrowserTabManager();
+    _tabs = BrowserTabManager(createInitialTab: false);
     _automation = BrowserAutomationService(_tabs);
     _deepSeek = DeepSeekAdapter(_automation);
     _ruleStore = BrowserRuleStore();
     _ruleEngine = BrowserRuleEngine(_automation);
+    _sessionStore = BrowserSessionStore();
     _queue = PromptQueue(
       adapterForTab: (_) => _deepSeek,
       uriForTab: (id) {
@@ -49,7 +55,64 @@ class _BrowserShellState extends State<BrowserShell> {
     );
     _tabs.addListener(_syncAddress);
     unawaited(_loadRules());
+    unawaited(_restoreSession());
+  }
+
+  Future<void> _restoreSession() async {
+    try {
+      final session = await _sessionStore.load();
+      if (!mounted) return;
+      if (session == null) {
+        _tabs.openTab(defaultBrowserUrl);
+      } else {
+        _tabs.restoreSession(session.tabs, session.activeTabId);
+        _queue.restoreTasks(session.tasks);
+        final paused = _queue.tasks
+            .where(
+              (task) =>
+                  task.status == TaskStatus.queued ||
+                  task.status == TaskStatus.interrupted,
+            )
+            .length;
+        _notice = paused == 0
+            ? 'Restored ${_tabs.tabs.length} browser tab(s).'
+            : 'Restored ${_tabs.tabs.length} tab(s). $paused queued instruction(s) are paused; resume when ready.';
+      }
+    } catch (error) {
+      if (!mounted) return;
+      _tabs.openTab(defaultBrowserUrl);
+      _notice = 'Could not restore the previous browser session: $error';
+    }
+    if (!mounted) return;
+    _tabs.addListener(_scheduleSessionSave);
+    _queue.addListener(_scheduleSessionSave);
     _syncAddress();
+    if (mounted) setState(() => _sessionReady = true);
+    _scheduleSessionSave();
+  }
+
+  void _scheduleSessionSave() {
+    if (!_sessionReady) return;
+    _sessionSaveTimer?.cancel();
+    _sessionSaveTimer = Timer(
+      const Duration(milliseconds: 400),
+      () => unawaited(_saveSessionNow()),
+    );
+  }
+
+  Future<void> _saveSessionNow() {
+    final snapshot = BrowserSession(
+      tabs: _tabs.tabs,
+      activeTabId: _tabs.activeTabId,
+      tasks: _queue.tasks,
+    );
+    final save = _sessionSaveTail
+        .catchError((Object _) {})
+        .then((_) => _sessionStore.save(snapshot));
+    _sessionSaveTail = save.catchError((Object error) {
+      _showNotice('Could not save browser session: $error');
+    });
+    return _sessionSaveTail;
   }
 
   Future<void> _loadRules() async {
@@ -73,7 +136,11 @@ class _BrowserShellState extends State<BrowserShell> {
 
   @override
   void dispose() {
+    _sessionSaveTimer?.cancel();
+    if (_sessionReady) unawaited(_saveSessionNow());
     _tabs.removeListener(_syncAddress);
+    _tabs.removeListener(_scheduleSessionSave);
+    _queue.removeListener(_scheduleSessionSave);
     _tabs.dispose();
     _queue.dispose();
     _addressController.dispose();
@@ -217,17 +284,19 @@ class _BrowserShellState extends State<BrowserShell> {
 
   @override
   Widget build(BuildContext context) => Scaffold(
-    body: SafeArea(
-      child: Column(
-        children: [
-          _buildTabBar(),
-          _buildNavigationBar(),
-          if (_notice != null) _buildNotice(),
-          Expanded(child: _buildWebViews()),
-          _buildPromptWorkspace(),
-        ],
-      ),
-    ),
+    body: !_sessionReady
+        ? const Center(child: CircularProgressIndicator())
+        : SafeArea(
+            child: Column(
+              children: [
+                _buildTabBar(),
+                _buildNavigationBar(),
+                if (_notice != null) _buildNotice(),
+                Expanded(child: _buildWebViews()),
+                _buildPromptWorkspace(),
+              ],
+            ),
+          ),
   );
 
   Widget _buildTabBar() => AnimatedBuilder(
@@ -550,10 +619,41 @@ class _BrowserShellState extends State<BrowserShell> {
               const Spacer(),
               AnimatedBuilder(
                 animation: Listenable.merge([_tabs, _queue]),
-                builder: (context, _) => Text(
-                  '${_queue.tasks.where((task) => task.tabId == _tabs.activeTabId && (task.status == TaskStatus.queued || task.status == TaskStatus.running)).length} pending',
-                  style: const TextStyle(fontSize: 11, color: Colors.white54),
-                ),
+                builder: (context, _) {
+                  final tabId = _tabs.activeTabId;
+                  final pendingCount = _queue.tasks
+                      .where(
+                        (task) =>
+                            task.tabId == tabId &&
+                            (task.status == TaskStatus.queued ||
+                                task.status == TaskStatus.running ||
+                                task.status == TaskStatus.interrupted),
+                      )
+                      .length;
+                  return Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        '$pendingCount pending',
+                        style: const TextStyle(
+                          fontSize: 11,
+                          color: Colors.white54,
+                        ),
+                      ),
+                      if (tabId != null && _queue.hasPausedTasksForTab(tabId))
+                        TextButton.icon(
+                          onPressed: () => _queue.resumePending(tabId),
+                          icon: const Icon(Icons.play_arrow, size: 14),
+                          label: const Text('Resume'),
+                          style: TextButton.styleFrom(
+                            visualDensity: VisualDensity.compact,
+                            padding: const EdgeInsets.symmetric(horizontal: 8),
+                            textStyle: const TextStyle(fontSize: 11),
+                          ),
+                        ),
+                    ],
+                  );
+                },
               ),
             ],
           ),
@@ -607,6 +707,11 @@ class _BrowserShellState extends State<BrowserShell> {
                       const Color(0xFFE58A91),
                       'Failed',
                     ),
+                    TaskStatus.interrupted => (
+                      Icons.pause_circle_outline,
+                      const Color(0xFFE5B978),
+                      'Paused',
+                    ),
                   };
                   return Padding(
                     padding: const EdgeInsets.symmetric(vertical: 3),
@@ -639,6 +744,18 @@ class _BrowserShellState extends State<BrowserShell> {
                               Icons.info_outline,
                               size: 14,
                               color: Color(0xFFE58A91),
+                            ),
+                          ),
+                        if (task.status == TaskStatus.failed ||
+                            task.status == TaskStatus.interrupted)
+                          IconButton(
+                            onPressed: () => _queue.retry(task.id),
+                            icon: const Icon(Icons.replay, size: 14),
+                            tooltip: 'Retry instruction',
+                            visualDensity: VisualDensity.compact,
+                            constraints: const BoxConstraints.tightFor(
+                              width: 26,
+                              height: 26,
                             ),
                           ),
                       ],

@@ -155,6 +155,71 @@ void main() {
       },
     );
 
+    test(
+      'restores pending tasks paused and resumes them in FIFO order',
+      () async {
+        final first = AutomationTask(
+          id: 'tab-10-task-1',
+          tabId: 'tab-10',
+          prompt: 'first restored prompt',
+        );
+        final second = AutomationTask(
+          id: 'tab-10-task-2',
+          tabId: 'tab-10',
+          prompt: 'second restored prompt',
+        )..status = TaskStatus.running;
+        final restored = PromptQueue(
+          adapterForTab: (_) => adapter,
+          uriForTab: (_) => Uri.parse('https://chat.deepseek.com/'),
+        );
+        addTearDown(restored.dispose);
+        restored.restoreTasks([first, second]);
+
+        expect(first.status, TaskStatus.queued);
+        expect(second.status, TaskStatus.interrupted);
+        expect(restored.hasPausedTasksForTab('tab-10'), isTrue);
+        expect(adapter.received, isEmpty);
+
+        restored.resumePending('tab-10');
+        await restored.waitForIdle('tab-10');
+        expect(adapter.received, [
+          'first restored prompt',
+          'second restored prompt',
+        ]);
+        expect(first.status, TaskStatus.completed);
+        expect(second.status, TaskStatus.completed);
+        expect(restored.hasPausedTasksForTab('tab-10'), isFalse);
+
+        final third = restored.enqueue('tab-10', 'third restored prompt');
+        expect(third.id, 'tab-10-task-3');
+        await restored.waitForIdle('tab-10');
+        expect(third.status, TaskStatus.completed);
+      },
+    );
+
+    test(
+      'retries an interrupted instruction only after explicit request',
+      () async {
+        final interrupted = AutomationTask(
+          id: 'tab-11-task-1',
+          tabId: 'tab-11',
+          prompt: 'possibly interrupted prompt',
+        )..status = TaskStatus.interrupted;
+        final restored = PromptQueue(
+          adapterForTab: (_) => adapter,
+          uriForTab: (_) => Uri.parse('https://chat.deepseek.com/'),
+        );
+        addTearDown(restored.dispose);
+        restored.restoreTasks([interrupted]);
+
+        expect(adapter.received, isEmpty);
+        expect(restored.retry(interrupted.id), isTrue);
+        await restored.waitForIdle('tab-11');
+        expect(adapter.received, ['possibly interrupted prompt']);
+        expect(interrupted.status, TaskStatus.completed);
+      },
+    );
+
     test('records unsupported websites as failed tasks', () async {
       final unsupported = PromptQueue(
         adapterForTab: (_) => adapter,

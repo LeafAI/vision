@@ -6,8 +6,11 @@ import '../models/browser_tab.dart';
 const String defaultBrowserUrl = 'https://chat.deepseek.com/';
 
 class BrowserTabManager extends ChangeNotifier {
-  BrowserTabManager({String initialUrl = defaultBrowserUrl}) {
-    openTab(initialUrl);
+  BrowserTabManager({
+    String initialUrl = defaultBrowserUrl,
+    bool createInitialTab = true,
+  }) {
+    if (createInitialTab) openTab(initialUrl);
   }
   final List<BrowserTab> _tabs = [];
   final Map<String, InAppWebViewController> _controllers = {};
@@ -28,6 +31,31 @@ class BrowserTabManager extends ChangeNotifier {
   InAppWebViewController? controllerFor(String tabId) => _controllers[tabId];
 
   BrowserTab openTab([String url = 'about:blank']) => _createTab(url);
+
+  /// Replaces the initial tab set with a validated persisted browser session.
+  /// WebView controllers are intentionally recreated for every restored tab.
+  void restoreSession(List<BrowserTab> restoredTabs, String? activeTabId) {
+    _tabs.clear();
+    _controllers.clear();
+    _nextId = 1;
+    for (final restored in restoredTabs) {
+      if (_tabs.any((tab) => tab.id == restored.id)) continue;
+      final url = normalizeBrowserUrl(restored.url);
+      final tab = BrowserTab(id: restored.id, url: url, title: restored.title);
+      _tabs.add(tab);
+      final suffix = RegExp(r'^tab-([0-9]+)$').firstMatch(tab.id);
+      final number = int.tryParse(suffix?.group(1) ?? '') ?? 0;
+      if (number >= _nextId) _nextId = number + 1;
+    }
+    if (_tabs.isEmpty) {
+      openTab(defaultBrowserUrl);
+      return;
+    }
+    _activeTabId = _tabs.any((tab) => tab.id == activeTabId)
+        ? activeTabId
+        : _tabs.last.id;
+    notifyListeners();
+  }
 
   BrowserTab openPopupTab(String url, {required int windowId}) =>
       _createTab(url, windowId: windowId);

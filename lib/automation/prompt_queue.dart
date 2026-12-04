@@ -9,18 +9,65 @@ abstract interface class PromptAdapter {
   Future<void> startNewSession(String tabId, {required String handoffNotes});
 }
 
-enum TaskStatus { queued, running, completed, failed }
+enum TaskStatus { queued, running, completed, failed, interrupted }
 
 class AutomationTask {
-  AutomationTask({required this.id, required this.tabId, required this.prompt});
+  AutomationTask({
+    required this.id,
+    required this.tabId,
+    required this.prompt,
+    DateTime? createdAt,
+  }) : createdAt = createdAt ?? DateTime.now();
+
   final String id;
   final String tabId;
   final String prompt;
-  final DateTime createdAt = DateTime.now();
+  final DateTime createdAt;
   TaskStatus status = TaskStatus.queued;
   String? response;
   String? error;
   int attempts = 0;
+
+  Map<String, dynamic> toJson() => {
+    'id': id,
+    'tabId': tabId,
+    'prompt': prompt,
+    'createdAt': createdAt.toIso8601String(),
+    'status': status.name,
+    'response': response,
+    'error': error,
+    'attempts': attempts,
+  };
+
+  factory AutomationTask.fromJson(Map<String, dynamic> json) {
+    final id = json['id'];
+    final tabId = json['tabId'];
+    final prompt = json['prompt'];
+    final createdAt = DateTime.tryParse(json['createdAt'] as String? ?? '');
+    final statusName = json['status'];
+    if (id is! String ||
+        tabId is! String ||
+        prompt is! String ||
+        prompt.trim().isEmpty ||
+        createdAt == null ||
+        !RegExp(r'^tab-[0-9]+-task-[0-9]+$').hasMatch(id) ||
+        !RegExp(r'^tab-[0-9]+$').hasMatch(tabId) ||
+        !id.startsWith('$tabId-task-')) {
+      throw const FormatException('Invalid persisted instruction task.');
+    }
+    final task = AutomationTask(
+      id: id,
+      tabId: tabId,
+      prompt: prompt,
+      createdAt: createdAt,
+    );
+    final status = TaskStatus.values.where((value) => value.name == statusName);
+    task.status = status.isEmpty ? TaskStatus.queued : status.first;
+    task.response = json['response'] as String?;
+    task.error = json['error'] as String?;
+    task.attempts = (json['attempts'] as num?)?.toInt() ?? 0;
+    return task;
+  }
 }
 
 /// FIFO per tab, while allowing independent tabs to make progress in parallel.
@@ -36,6 +83,7 @@ class PromptQueue extends ChangeNotifier {
   final List<AutomationTask> _tasks = [];
   final Map<String, Future<void>> _tails = {};
   final Map<String, int> _taskCounters = {};
+  final Set<String> _scheduledTaskIds = {};
   bool _disposed = false;
 
   @override
@@ -51,6 +99,82 @@ class PromptQueue extends ChangeNotifier {
   List<AutomationTask> get tasks => List.unmodifiable(_tasks);
   bool get isBusy => _tails.isNotEmpty;
 
+  /// Rehydrates tasks without running them. A task that was in flight when
+  /// the process stopped is marked interrupted and requires an explicit retry.
+  void restoreTasks(Iterable<AutomationTask> restoredTasks) {
+    for (final task in restoredTasks) {
+      if (_tasks.any((existing) => existing.id == task.id)) continue;
+      if (task.status == TaskStatus.running) {
+        task.status = TaskStatus.interrupted;
+        task.error =
+            'The app closed before this instruction finished. Retry to submit it again.';
+      }
+      _tasks.add(task);
+      final taskId = RegExp(
+        '^${RegExp.escape(task.tabId)}-task-([0-9]+)\$',
+      ).firstMatch(task.id);
+      final counter = int.tryParse(taskId?.group(1) ?? '') ?? 0;
+      if (counter > (_taskCounters[task.tabId] ?? 0)) {
+        _taskCounters[task.tabId] = counter;
+      }
+    }
+    _notify();
+  }
+
+  bool hasPausedTasksForTab(String tabId) => _tasks.any(
+    (task) =>
+        task.tabId == tabId &&
+        !_scheduledTaskIds.contains(task.id) &&
+        (task.status == TaskStatus.queued ||
+            task.status == TaskStatus.interrupted),
+  );
+
+  int pausedTaskCountForTab(String tabId) => _tasks
+      .where(
+        (task) =>
+            task.tabId == tabId &&
+            !_scheduledTaskIds.contains(task.id) &&
+            (task.status == TaskStatus.queued ||
+                task.status == TaskStatus.interrupted),
+      )
+      .length;
+
+  /// Resumes restored queued tasks in their original order for one tab.
+  void resumePending(String tabId) {
+    for (final task in _tasks.where((task) => task.tabId == tabId)) {
+      if (task.status != TaskStatus.queued &&
+          task.status != TaskStatus.interrupted) {
+        continue;
+      }
+      if (task.status == TaskStatus.interrupted) task.error = null;
+      task.status = TaskStatus.queued;
+      _schedule(task);
+    }
+    _notify();
+  }
+
+  /// Explicitly retries a failed or interrupted instruction.
+  bool retry(String taskId) {
+    AutomationTask? task;
+    for (final candidate in _tasks) {
+      if (candidate.id == taskId) {
+        task = candidate;
+        break;
+      }
+    }
+    if (task == null ||
+        (task.status != TaskStatus.failed &&
+            task.status != TaskStatus.interrupted)) {
+      return false;
+    }
+    task.status = TaskStatus.queued;
+    task.error = null;
+    task.response = null;
+    _schedule(task);
+    _notify();
+    return true;
+  }
+
   AutomationTask enqueue(String tabId, String prompt) {
     final trimmed = prompt.trim();
     if (trimmed.isEmpty) {
@@ -65,16 +189,22 @@ class PromptQueue extends ChangeNotifier {
     );
     _tasks.add(task);
     _notify();
-    final previous = _tails[tabId] ?? Future<void>.value();
+    _schedule(task);
+    return task;
+  }
+
+  void _schedule(AutomationTask task) {
+    if (!_scheduledTaskIds.add(task.id)) return;
+    final previous = _tails[task.tabId] ?? Future<void>.value();
     final run = previous.then((_) => _execute(task));
-    _tails[tabId] = run;
+    _tails[task.tabId] = run;
     unawaited(
       run.then((_) {
-        if (identical(_tails[tabId], run)) _tails.remove(tabId);
+        _scheduledTaskIds.remove(task.id);
+        if (identical(_tails[task.tabId], run)) _tails.remove(task.tabId);
         _notify();
       }),
     );
-    return task;
   }
 
   Future<void> waitForIdle(String tabId) async {

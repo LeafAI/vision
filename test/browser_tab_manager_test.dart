@@ -1,5 +1,6 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:vision/browser/browser_tab_manager.dart';
+import 'package:vision/models/browser_tab.dart';
 
 void main() {
   group('BrowserTabManager', () {
@@ -42,6 +43,31 @@ void main() {
       expect(manager.activeTab?.url, 'about:blank');
       manager.dispose();
     });
+    test('restores multiple persisted tabs and the selected tab', () {
+      final manager = BrowserTabManager(createInitialTab: false);
+      manager.restoreSession([
+        BrowserTab(id: 'tab-2', url: 'https://example.com', title: 'Example'),
+        BrowserTab(
+          id: 'tab-7',
+          url: 'https://chat.deepseek.com/',
+          title: 'Chat',
+        ),
+      ], 'tab-2');
+
+      expect(manager.tabs, hasLength(2));
+      expect(manager.activeTabId, 'tab-2');
+      expect(manager.openTab().id, 'tab-8');
+      manager.dispose();
+    });
+
+    test('opens a default browser tab when the saved tab list is empty', () {
+      final manager = BrowserTabManager(createInitialTab: false);
+      manager.restoreSession([], null);
+      expect(manager.tabs, hasLength(1));
+      expect(manager.activeTab?.url, 'https://chat.deepseek.com/');
+      manager.dispose();
+    });
+
     test('rejects non-web schemes and malformed URLs', () {
       expect(
         () => BrowserTabManager.normalizeBrowserUrl('javascript:alert(1)'),
