@@ -1,14 +1,18 @@
 import 'package:flutter/material.dart';
 
 import 'ui/browser_shell.dart';
+import 'workspace/instance_config.dart';
 
-void main() {
+Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  runApp(const VisionApp());
+  final instanceConfig = await WorkspaceService.loadInstanceConfig();
+  runApp(VisionApp(instanceConfig: instanceConfig));
 }
 
 class VisionApp extends StatelessWidget {
-  const VisionApp({super.key});
+  const VisionApp({required this.instanceConfig, super.key});
+
+  final VisionInstanceConfig instanceConfig;
   @override
   Widget build(BuildContext context) {
     final scheme = ColorScheme.fromSeed(
@@ -16,7 +20,9 @@ class VisionApp extends StatelessWidget {
       brightness: Brightness.dark,
     );
     return MaterialApp(
-      title: 'Vision',
+      title: instanceConfig.profileId == 'default'
+          ? 'Vision'
+          : 'Vision — ${instanceConfig.profileName}',
       debugShowCheckedModeBanner: false,
       theme: ThemeData(
         colorScheme: scheme,
@@ -25,7 +31,7 @@ class VisionApp extends StatelessWidget {
         scaffoldBackgroundColor: const Color(0xFF111318),
         appBarTheme: const AppBarTheme(backgroundColor: Color(0xFF171A21)),
       ),
-      home: const BrowserShell(),
+      home: BrowserShell(instanceConfig: instanceConfig),
     );
   }
 }

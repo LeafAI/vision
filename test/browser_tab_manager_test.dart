@@ -60,6 +60,29 @@ void main() {
       manager.dispose();
     });
 
+    test('restores each tab workspace association independently', () {
+      final manager = BrowserTabManager(createInitialTab: false);
+      manager.restoreSession([
+        BrowserTab(
+          id: 'tab-1',
+          url: 'https://chat.deepseek.com/',
+          workspacePath: '/work/apexes',
+        ),
+        BrowserTab(
+          id: 'tab-2',
+          url: 'https://chat.deepseek.com/',
+          workspacePath: '/work/vision',
+        ),
+      ], 'tab-1');
+
+      expect(manager.tabById('tab-1')?.workspacePath, '/work/apexes');
+      expect(manager.tabById('tab-2')?.workspacePath, '/work/vision');
+      manager.updateWorkspace('tab-1', '/work/securl');
+      expect(manager.tabById('tab-1')?.workspacePath, '/work/securl');
+      expect(manager.tabById('tab-2')?.workspacePath, '/work/vision');
+      manager.dispose();
+    });
+
     test('opens a default browser tab when the saved tab list is empty', () {
       final manager = BrowserTabManager(createInitialTab: false);
       manager.restoreSession([], null);

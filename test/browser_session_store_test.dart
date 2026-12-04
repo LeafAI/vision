@@ -18,6 +18,7 @@ void main() {
         id: 'tab-3',
         url: 'https://chat.deepseek.com/chat',
         title: 'DeepSeek',
+        workspacePath: '/Users/test/work/apexes',
       );
       final completed =
           AutomationTask(
@@ -27,11 +28,15 @@ void main() {
               createdAt: DateTime.utc(2026, 12, 4),
             )
             ..status = TaskStatus.completed
-            ..response = 'The paper proposes a new method.';
+            ..response = 'The paper proposes a new method.'
+            ..submittedAt = DateTime.utc(2026, 12, 4, 9, 59)
+            ..finishedAt = DateTime.utc(2026, 12, 4, 10);
       final queued = AutomationTask(
         id: 'tab-3-task-2',
         tabId: 'tab-3',
         prompt: 'compare it with prior work',
+        delayBeforeSendSeconds: 4,
+        submittedAt: DateTime.utc(2026, 12, 4, 10),
       );
 
       await store.save(
@@ -45,10 +50,107 @@ void main() {
 
       expect(restored, isNotNull);
       expect(restored!.tabs.single.url, tab.url);
+      expect(restored.tabs.single.workspacePath, tab.workspacePath);
       expect(restored.activeTabId, tab.id);
       expect(restored.tasks, hasLength(2));
       expect(restored.tasks.first.response, completed.response);
+      expect(restored.tasks.first.finishedAt, completed.finishedAt);
       expect(restored.tasks.last.status, TaskStatus.queued);
+      expect(restored.tasks.last.delayBeforeSendSeconds, 4);
+      expect(restored.tasks.last.submittedAt, DateTime.utc(2026, 12, 4, 10));
+    });
+
+    test('isolates persisted sessions by Vision instance profile', () async {
+      final apexesStore = BrowserSessionStore(namespace: 'apexes');
+      final visionStore = BrowserSessionStore(namespace: 'vision');
+      final apexesTab = BrowserTab(
+        id: 'tab-1',
+        url: 'https://chat.deepseek.com/',
+        workspacePath: '/work/apexes',
+      );
+      final visionTab = BrowserTab(
+        id: 'tab-1',
+        url: 'https://chat.deepseek.com/',
+        workspacePath: '/work/vision',
+      );
+
+      await apexesStore.save(
+        BrowserSession(
+          tabs: [apexesTab],
+          activeTabId: apexesTab.id,
+          tasks: const [],
+        ),
+      );
+      await visionStore.save(
+        BrowserSession(
+          tabs: [visionTab],
+          activeTabId: visionTab.id,
+          tasks: const [],
+        ),
+      );
+
+      expect(
+        (await apexesStore.load())!.tabs.single.workspacePath,
+        '/work/apexes',
+      );
+      expect(
+        (await visionStore.load())!.tabs.single.workspacePath,
+        '/work/vision',
+      );
+      expect((await BrowserSessionStore().load()), isNull);
+    });
+
+    test('persists whole-queue loop configuration and progress', () async {
+      final store = BrowserSessionStore();
+      final tab = BrowserTab(id: 'tab-1', url: 'https://chat.deepseek.com/');
+      final first = AutomationTask(
+        id: 'tab-1-task-1',
+        tabId: 'tab-1',
+        prompt: 'First step',
+        deferred: true,
+      );
+      final second = AutomationTask(
+        id: 'tab-1-task-2',
+        tabId: 'tab-1',
+        prompt: 'Second step',
+        deferred: true,
+      );
+      final run =
+          QueueLoopRun(
+              id: 'tab-1-loop-1',
+              tabId: 'tab-1',
+              taskIds: [first.id, second.id],
+              maxRounds: 7,
+              intervalSeconds: 12,
+            )
+            ..currentRound = 2
+            ..currentTaskIndex = 1
+            ..completedRounds = 1
+            ..delayPending = true
+            ..nextMessageNotBefore = DateTime.utc(2026, 12, 4, 10, 1)
+            ..status = QueueLoopStatus.running;
+
+      await store.save(
+        BrowserSession(
+          tabs: [tab],
+          activeTabId: tab.id,
+          tasks: [first, second],
+          queueLoops: [run],
+        ),
+      );
+      final restored = await store.load();
+      final saved = restored!.queueLoops.single;
+
+      expect(saved.maxRounds, 7);
+      expect(saved.intervalSeconds, 12);
+      expect(saved.taskIds, [first.id, second.id]);
+      expect(saved.currentRound, 2);
+      expect(saved.currentTaskIndex, 1);
+      expect(saved.completedRounds, 1);
+      expect(saved.delayPending, isTrue);
+      expect(saved.nextMessageNotBefore, DateTime.utc(2026, 12, 4, 10, 1));
+      expect(saved.status, QueueLoopStatus.running);
+      expect(restored.tasks.every((task) => task.deferred), isTrue);
     });
 
     test('persists loop task settings and iteration history', () async {

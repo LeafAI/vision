@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_inappwebview_forge/flutter_inappwebview_forge.dart';
 
 import '../automation/browser_automation_service.dart';
@@ -11,15 +12,19 @@ import '../automation/prompt_queue.dart';
 import '../browser/browser_tab_manager.dart';
 import '../models/browser_tab.dart';
 import '../persistence/browser_session_store.dart';
+import '../workspace/instance_config.dart';
 
 class BrowserShell extends StatefulWidget {
-  const BrowserShell({super.key});
+  const BrowserShell({required this.instanceConfig, super.key});
+
+  final VisionInstanceConfig instanceConfig;
   @override
   State<BrowserShell> createState() => _BrowserShellState();
 }
 
 class _BrowserShellState extends State<BrowserShell> {
   late final BrowserTabManager _tabs;
+  late final WorkspaceService _workspaceService;
   late final BrowserAutomationService _automation;
   late final DeepSeekAdapter _deepSeek;
   late final PromptQueue _queue;
@@ -28,12 +33,16 @@ class _BrowserShellState extends State<BrowserShell> {
   late final BrowserSessionStore _sessionStore;
   final TextEditingController _addressController = TextEditingController();
   final TextEditingController _promptController = TextEditingController();
-  final TextEditingController _criteriaController = TextEditingController();
   Timer? _sessionSaveTimer;
   Future<void> _sessionSaveTail = Future<void>.value();
   bool _sessionReady = false;
-  bool _loopMode = false;
-  int _loopMaxIterations = 5;
+  bool _loopMode = true;
+  final TextEditingController _loopRoundsController = TextEditingController(
+    text: '5',
+  );
+  final TextEditingController _loopIntervalController = TextEditingController(
+    text: '0',
+  );
   List<BrowserRule> _rules = [];
   String? _notice;
   String? _lastSyncedTabId;
@@ -42,12 +51,15 @@ class _BrowserShellState extends State<BrowserShell> {
   @override
   void initState() {
     super.initState();
+    _workspaceService = const WorkspaceService();
     _tabs = BrowserTabManager(createInitialTab: false);
     _automation = BrowserAutomationService(_tabs);
     _deepSeek = DeepSeekAdapter(_automation);
-    _ruleStore = BrowserRuleStore();
+    _ruleStore = BrowserRuleStore(namespace: widget.instanceConfig.profileId);
     _ruleEngine = BrowserRuleEngine(_automation);
-    _sessionStore = BrowserSessionStore();
+    _sessionStore = BrowserSessionStore(
+      namespace: widget.instanceConfig.profileId,
+    );
     _queue = PromptQueue(
       adapterForTab: (_) => _deepSeek,
       uriForTab: (id) {
@@ -70,16 +82,60 @@ class _BrowserShellState extends State<BrowserShell> {
       } else {
         _tabs.restoreSession(session.tabs, session.activeTabId);
         _queue.restoreTasks(session.tasks);
-        final paused = _queue.tasks
-            .where(
-              (task) =>
-                  task.status == TaskStatus.queued ||
-                  task.status == TaskStatus.interrupted,
-            )
+        _queue.restoreQueueLoops(session.queueLoops);
+        final paused = _tabs.tabs.fold<int>(
+          0,
+          (count, tab) => count + _queue.pausedTaskCountForTab(tab.id),
+        );
+        final interruptedLoops = _queue.queueLoops
+            .where((run) => run.status == QueueLoopStatus.interrupted)
             .length;
-        _notice = paused == 0
+        _notice = interruptedLoops > 0
+            ? 'Restored ${_tabs.tabs.length} tab(s). $interruptedLoops queue loop(s) were interrupted. Inspect the current DeepSeek response before restarting to avoid duplicate prompts.'
+            : paused == 0
             ? 'Restored ${_tabs.tabs.length} browser tab(s).'
             : 'Restored ${_tabs.tabs.length} tab(s). $paused queued instruction(s) are paused; resume when ready.';
+      }
+      if (widget.instanceConfig.nativeWorkspaceSupported) {
+        for (final tab in _tabs.tabs) {
+          try {
+            final restoredWorkspace = await _workspaceService.restoreWorkspace(
+              tab.id,
+            );
+            _tabs.updateWorkspace(tab.id, restoredWorkspace);
+            if (tab.workspacePath != null && restoredWorkspace == null) {
+              _notice =
+                  'Workspace access for ${tab.displayTitle} needs to be selected again.';
+            }
+          } catch (error) {
+            // A stale or revoked folder permission must not discard the saved
+            // browser tabs, prompts, or queue progress.
+            _tabs.updateWorkspace(tab.id, null);
+            _notice = 'Could not restore a tab workspace: $error';
+          }
+        }
+      }
+      if (widget.instanceConfig.profileId != 'default' &&
+          !widget.instanceConfig.webStorageIsolationSupported) {
+        _notice =
+            'This macOS version does not support isolated WebKit profiles. Upgrade to macOS 14 or later to isolate browser storage between Vision instances.';
+      }
+      final activeTab = _tabs.activeTab;
+      if (activeTab != null &&
+          activeTab.workspacePath == null &&
+          widget.instanceConfig.launchWorkspacePath != null &&
+          widget.instanceConfig.nativeWorkspaceSupported) {
+        try {
+          final selectedWorkspace = await _workspaceService.chooseWorkspace(
+            tabId: activeTab.id,
+            initialPath: widget.instanceConfig.launchWorkspacePath,
+          );
+          if (selectedWorkspace != null) {
+            _tabs.updateWorkspace(activeTab.id, selectedWorkspace);
+          }
+        } catch (error) {
+          _notice = 'Could not authorize the startup workspace: $error';
+        }
       }
     } catch (error) {
       if (!mounted) return;
@@ -108,6 +164,7 @@ class _BrowserShellState extends State<BrowserShell> {
       tabs: _tabs.tabs,
       activeTabId: _tabs.activeTabId,
       tasks: _queue.tasks,
+      queueLoops: _queue.queueLoops,
     );
     final save = _sessionSaveTail
         .catchError((Object _) {})
@@ -148,13 +205,61 @@ class _BrowserShellState extends State<BrowserShell> {
     _queue.dispose();
     _addressController.dispose();
     _promptController.dispose();
-    _criteriaController.dispose();
+    _loopRoundsController.dispose();
+    _loopIntervalController.dispose();
     super.dispose();
   }
 
   void _showNotice(String message) {
     if (!mounted) return;
     setState(() => _notice = message);
+  }
+
+  Future<void> _chooseWorkspace(String tabId) async {
+    final tab = _tabs.tabById(tabId);
+    if (tab == null) return;
+    try {
+      final path = await _workspaceService.chooseWorkspace(
+        tabId: tabId,
+        initialPath: tab.workspacePath,
+      );
+      if (path == null || !mounted) return;
+      _tabs.updateWorkspace(tabId, path);
+      _showNotice('Workspace for this tab set to $path');
+    } catch (error) {
+      _showNotice('Could not set the tab workspace: $error');
+    }
+  }
+
+  Future<void> _closeTab(String tabId) async {
+    if (_tabs.tabById(tabId)?.workspacePath != null) {
+      try {
+        await _workspaceService.clearWorkspace(tabId);
+      } catch (error) {
+        _showNotice('Could not release the tab workspace: $error');
+      }
+    }
+    _tabs.closeTab(tabId);
+  }
+
+  Future<void> _clearWorkspace(String tabId) async {
+    try {
+      await _workspaceService.clearWorkspace(tabId);
+      _tabs.updateWorkspace(tabId, null);
+      _showNotice('The tab workspace has been cleared.');
+    } catch (error) {
+      _showNotice('Could not clear the tab workspace: $error');
+    }
+  }
+
+  String _workspaceLabel(String? path) {
+    if (path == null || path.isEmpty) return 'Set workdir';
+    final normalized = path.replaceAll('\\', '/');
+    final name = normalized
+        .split('/')
+        .where((part) => part.isNotEmpty)
+        .lastOrNull;
+    return name ?? path;
   }
 
   Future<void> _navigate() async {
@@ -181,19 +286,118 @@ class _BrowserShellState extends State<BrowserShell> {
     }
     try {
       if (_loopMode) {
-        _queue.enqueueLoop(
-          tab.id,
-          prompt,
-          acceptanceCriteria: _criteriaController.text,
-          maxIterations: _loopMaxIterations,
-        );
+        _queue.enqueueDeferred(tab.id, prompt);
       } else {
-        _queue.enqueue(tab.id, prompt);
+        final intervalSeconds = int.tryParse(
+          _loopIntervalController.text.trim(),
+        );
+        if (intervalSeconds == null || intervalSeconds < 0) {
+          _showNotice(
+            'Enter zero or a positive whole number for the message interval.',
+          );
+          return;
+        }
+        _queue.enqueue(tab.id, prompt, intervalSeconds: intervalSeconds);
       }
       _promptController.clear();
       FocusScope.of(context).unfocus();
     } catch (error) {
       _showNotice('Could not enqueue prompt: $error');
+    }
+  }
+
+  Future<void> _resumeQueueLoop(String runId) async {
+    try {
+      final resumed = await _queue.resumeQueueLoop(runId);
+      if (resumed) {
+        _showNotice('Resumed the queue loop from the next unsent message.');
+      } else {
+        _showNotice('This queue loop is no longer in a resumable state.');
+      }
+    } catch (error) {
+      _showNotice('Could not resume queue loop: $error');
+    }
+  }
+
+  Future<void> _restartQueueLoop(String runId) async {
+    try {
+      final restarted = await _queue.restartQueueLoop(runId);
+      if (restarted) {
+        _showNotice(
+          'Restarted the completed queue loop from the first message.',
+        );
+      } else {
+        _showNotice('This completed queue loop can no longer be restarted.');
+      }
+    } catch (error) {
+      _showNotice('Could not restart the queue loop: $error');
+    }
+  }
+
+  void _startQueueLoop(String tabId) {
+    final maxRounds = int.tryParse(_loopRoundsController.text.trim());
+    if (maxRounds == null || maxRounds < 1) {
+      _showNotice('Enter a positive whole number for maximum queue rounds.');
+      return;
+    }
+    final intervalSeconds = int.tryParse(_loopIntervalController.text.trim());
+    if (intervalSeconds == null || intervalSeconds < 0) {
+      _showNotice(
+        'Enter zero or a positive whole number for the message interval.',
+      );
+      return;
+    }
+    try {
+      final run = _queue.startQueueLoop(
+        tabId,
+        maxRounds: maxRounds,
+        intervalSeconds: intervalSeconds,
+      );
+      _showNotice(
+        'Started ${run.taskIds.length} queued instruction(s) for ${run.maxRounds} round(s), with a ${run.intervalSeconds}s pause after each reply.',
+      );
+    } catch (error) {
+      _showNotice('Could not start queue loop: $error');
+    }
+  }
+
+  Future<void> _editQueuedTask(AutomationTask task) async {
+    final controller = TextEditingController(text: task.prompt);
+    final updatedPrompt = await showDialog<String>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Edit queue message'),
+        content: SizedBox(
+          width: 440,
+          child: TextField(
+            controller: controller,
+            autofocus: true,
+            minLines: 2,
+            maxLines: 8,
+            decoration: const InputDecoration(
+              hintText: 'Instruction to send in each queue round',
+              border: OutlineInputBorder(),
+            ),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(dialogContext).pop(controller.text),
+            child: const Text('Save'),
+          ),
+        ],
+      ),
+    );
+    controller.dispose();
+    if (!mounted || updatedPrompt == null) return;
+    if (!_queue.editQueuedTask(task.id, updatedPrompt)) {
+      _showNotice(
+        'This message can no longer be edited because its queue loop has started.',
+      );
     }
   }
 
@@ -372,7 +576,7 @@ class _BrowserShellState extends State<BrowserShell> {
                           ),
                           InkWell(
                             borderRadius: BorderRadius.circular(4),
-                            onTap: () => _tabs.closeTab(tab.id),
+                            onTap: () => unawaited(_closeTab(tab.id)),
                             child: const Padding(
                               padding: EdgeInsets.all(4),
                               child: Icon(
@@ -396,6 +600,19 @@ class _BrowserShellState extends State<BrowserShell> {
             tooltip: 'New tab',
             visualDensity: VisualDensity.compact,
           ),
+          if (widget.instanceConfig.profileId != 'default') ...[
+            const SizedBox(width: 8),
+            Tooltip(
+              message: 'Isolated Vision instance profile',
+              child: Text(
+                widget.instanceConfig.profileName,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(fontSize: 11, color: Colors.white54),
+              ),
+            ),
+            const SizedBox(width: 8),
+          ],
         ],
       ),
     ),
@@ -452,7 +669,72 @@ class _BrowserShellState extends State<BrowserShell> {
                 ),
               ),
             ),
-            const SizedBox(width: 8),
+            const SizedBox(width: 6),
+            if (widget.instanceConfig.nativeWorkspaceSupported) ...[
+              PopupMenuButton<String>(
+                tooltip: tab?.workspacePath ?? 'Set a workspace for this tab',
+                onSelected: (value) {
+                  if (tab == null) return;
+                  if (value == 'choose') {
+                    unawaited(_chooseWorkspace(tab.id));
+                  } else if (value == 'clear') {
+                    unawaited(_clearWorkspace(tab.id));
+                  }
+                },
+                itemBuilder: (context) => [
+                  PopupMenuItem(
+                    value: 'choose',
+                    child: Text(
+                      tab?.workspacePath == null
+                          ? 'Choose tab workspace…'
+                          : 'Change tab workspace…',
+                    ),
+                  ),
+                  if (tab?.workspacePath != null)
+                    const PopupMenuItem(
+                      value: 'clear',
+                      child: Text('Clear tab workspace'),
+                    ),
+                ],
+                child: Container(
+                  constraints: const BoxConstraints(maxWidth: 138),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 6,
+                  ),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF11141B),
+                    borderRadius: BorderRadius.circular(16),
+                    border: Border.all(color: const Color(0xFF343A47)),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const Icon(
+                        Icons.folder_open,
+                        size: 15,
+                        color: Color(0xFF9BB3FF),
+                      ),
+                      const SizedBox(width: 5),
+                      Flexible(
+                        child: Text(
+                          _workspaceLabel(tab?.workspacePath),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(fontSize: 11),
+                        ),
+                      ),
+                      const Icon(
+                        Icons.arrow_drop_down,
+                        size: 15,
+                        color: Colors.white54,
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
+            const SizedBox(width: 4),
             IconButton(
               onPressed: _editRules,
               icon: const Icon(Icons.rule, size: 20),
@@ -509,6 +791,7 @@ class _BrowserShellState extends State<BrowserShell> {
         windowId: tab.windowId,
         initialUrlRequest: URLRequest(url: WebUri(tab.url)),
         initialSettings: InAppWebViewSettings(
+          containerId: widget.instanceConfig.webContainerId,
           javaScriptEnabled: true,
           useShouldOverrideUrlLoading: true,
           mediaPlaybackRequiresUserGesture: true,
@@ -530,7 +813,7 @@ class _BrowserShellState extends State<BrowserShell> {
         },
         onCloseWindow: (controller) {
           final popupTabId = _tabs.tabIdForController(controller);
-          if (popupTabId != null) _tabs.closeTab(popupTabId);
+          if (popupTabId != null) unawaited(_closeTab(popupTabId));
         },
         onLoadStart: (controller, url) => _tabs.updateTab(
           tab.id,
@@ -603,7 +886,7 @@ class _BrowserShellState extends State<BrowserShell> {
   );
 
   Widget _buildPromptWorkspace() => Container(
-    height: _loopMode ? 274 : 218,
+    height: 218,
     decoration: const BoxDecoration(
       color: Color(0xFF191D25),
       border: Border(top: BorderSide(color: Color(0xFF303643))),
@@ -631,7 +914,7 @@ class _BrowserShellState extends State<BrowserShell> {
               ),
               const SizedBox(width: 10),
               const Text(
-                'Loop',
+                'Loop queue',
                 style: TextStyle(fontSize: 11, color: Colors.white70),
               ),
               Transform.scale(
@@ -642,41 +925,81 @@ class _BrowserShellState extends State<BrowserShell> {
                   materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
                 ),
               ),
-              if (_loopMode)
-                DropdownButton<int>(
-                  value: _loopMaxIterations,
-                  isDense: true,
-                  underline: const SizedBox.shrink(),
-                  style: const TextStyle(fontSize: 11, color: Colors.white70),
-                  dropdownColor: const Color(0xFF252A35),
-                  items: [3, 5, 10]
-                      .map(
-                        (count) => DropdownMenuItem(
-                          value: count,
-                          child: Text('$count rounds'),
-                        ),
-                      )
-                      .toList(),
-                  onChanged: (value) {
-                    if (value != null) {
-                      setState(() => _loopMaxIterations = value);
-                    }
-                  },
+              if (_loopMode) ...[
+                const Text(
+                  'Max rounds',
+                  style: TextStyle(fontSize: 11, color: Colors.white70),
                 ),
+                const SizedBox(width: 5),
+                SizedBox(
+                  width: 66,
+                  child: TextField(
+                    controller: _loopRoundsController,
+                    keyboardType: TextInputType.number,
+                    inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(fontSize: 12, color: Colors.white),
+                    decoration: const InputDecoration(
+                      hintText: '5',
+                      hintStyle: TextStyle(color: Colors.white38),
+                      isDense: true,
+                      contentPadding: EdgeInsets.symmetric(
+                        horizontal: 7,
+                        vertical: 8,
+                      ),
+                      border: OutlineInputBorder(),
+                    ),
+                  ),
+                ),
+              ],
+              const SizedBox(width: 8),
+              const Tooltip(
+                message:
+                    'Wait this many seconds after the previous DeepSeek reply before sending the next queued message.',
+                child: Text(
+                  'Delay (s)',
+                  style: TextStyle(fontSize: 11, color: Colors.white70),
+                ),
+              ),
+              const SizedBox(width: 5),
+              SizedBox(
+                width: 56,
+                child: TextField(
+                  controller: _loopIntervalController,
+                  keyboardType: TextInputType.number,
+                  inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(fontSize: 12, color: Colors.white),
+                  decoration: const InputDecoration(
+                    hintText: '0',
+                    hintStyle: TextStyle(color: Colors.white38),
+                    isDense: true,
+                    contentPadding: EdgeInsets.symmetric(
+                      horizontal: 7,
+                      vertical: 8,
+                    ),
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+              ),
               const Spacer(),
               AnimatedBuilder(
                 animation: Listenable.merge([_tabs, _queue]),
                 builder: (context, _) {
                   final tabId = _tabs.activeTabId;
-                  final pendingCount = _queue.tasks
+                  if (tabId == null) return const SizedBox.shrink();
+                  final tasks = _queue.tasks.where(
+                    (task) => task.tabId == tabId,
+                  );
+                  final pendingCount = tasks
                       .where(
                         (task) =>
-                            task.tabId == tabId &&
-                            (task.status == TaskStatus.queued ||
-                                task.status == TaskStatus.running ||
-                                task.status == TaskStatus.interrupted),
+                            task.status == TaskStatus.queued ||
+                            task.status == TaskStatus.running ||
+                            task.status == TaskStatus.interrupted,
                       )
                       .length;
+                  final run = _queue.latestQueueLoopForTab(tabId);
                   return Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
@@ -687,7 +1010,136 @@ class _BrowserShellState extends State<BrowserShell> {
                           color: Colors.white54,
                         ),
                       ),
-                      if (tabId != null && _queue.hasPausedTasksForTab(tabId))
+                      if (run?.status == QueueLoopStatus.running ||
+                          run?.status == QueueLoopStatus.queued) ...[
+                        const SizedBox(width: 8),
+                        Text(
+                          'Round ${run!.completedRounds + 1}/${run.maxRounds} · ${run.intervalSeconds}s pause',
+                          style: const TextStyle(
+                            fontSize: 11,
+                            color: Color(0xFF9BB3FF),
+                          ),
+                        ),
+                        if (run.delayPending) ...[
+                          const SizedBox(width: 8),
+                          Text(
+                            'Waiting ${run.intervalSeconds}s after reply',
+                            style: const TextStyle(
+                              fontSize: 11,
+                              color: Color(0xFFE5B978),
+                            ),
+                          ),
+                        ],
+                        if (run.stopRequested) ...[
+                          const SizedBox(width: 8),
+                          const Text(
+                            'Pausing…',
+                            style: TextStyle(
+                              fontSize: 11,
+                              color: Color(0xFFE5B978),
+                            ),
+                          ),
+                          const IconButton(
+                            onPressed: null,
+                            icon: Icon(Icons.hourglass_top, size: 16),
+                            tooltip: 'Waiting for the current response',
+                            visualDensity: VisualDensity.compact,
+                            constraints: BoxConstraints.tightFor(
+                              width: 26,
+                              height: 26,
+                            ),
+                          ),
+                        ] else
+                          IconButton(
+                            onPressed: () => _queue.pauseQueueLoop(run.id),
+                            icon: const Icon(
+                              Icons.pause_circle_outline,
+                              size: 16,
+                            ),
+                            tooltip: 'Pause queue loop after current response',
+                            visualDensity: VisualDensity.compact,
+                            constraints: const BoxConstraints.tightFor(
+                              width: 26,
+                              height: 26,
+                            ),
+                          ),
+                      ] else if (run?.status == QueueLoopStatus.paused) ...[
+                        const SizedBox(width: 8),
+                        Text(
+                          'Paused · Round ${run!.completedRounds + 1}/${run.maxRounds}',
+                          style: const TextStyle(
+                            fontSize: 11,
+                            color: Color(0xFFE5B978),
+                          ),
+                        ),
+                        TextButton.icon(
+                          onPressed: () => _resumeQueueLoop(run.id),
+                          icon: const Icon(Icons.play_arrow, size: 14),
+                          label: const Text('Resume'),
+                          style: TextButton.styleFrom(
+                            visualDensity: VisualDensity.compact,
+                            padding: const EdgeInsets.symmetric(horizontal: 8),
+                            textStyle: const TextStyle(fontSize: 11),
+                          ),
+                        ),
+                      ] else if (run?.status ==
+                          QueueLoopStatus.interrupted) ...[
+                        const SizedBox(width: 8),
+                        const Tooltip(
+                          message:
+                              'The current prompt may have been submitted without a confirmed response. Inspect DeepSeek before manually retrying to avoid duplicates.',
+                          child: Icon(
+                            Icons.warning_amber_rounded,
+                            size: 16,
+                            color: Color(0xFFE5B978),
+                          ),
+                        ),
+                      ] else if (run?.status == QueueLoopStatus.completed &&
+                          _loopMode) ...[
+                        const SizedBox(width: 8),
+                        Text(
+                          'Completed · ${run!.completedRounds}/${run.maxRounds} rounds',
+                          style: const TextStyle(
+                            fontSize: 11,
+                            color: Colors.white54,
+                          ),
+                        ),
+                        TextButton.icon(
+                          onPressed: () => _restartQueueLoop(run.id),
+                          icon: const Icon(Icons.replay, size: 14),
+                          label: const Text('Restart'),
+                          style: TextButton.styleFrom(
+                            visualDensity: VisualDensity.compact,
+                            padding: const EdgeInsets.symmetric(horizontal: 8),
+                            textStyle: const TextStyle(fontSize: 11),
+                          ),
+                        ),
+                        if (_queue.hasQueuedTasksForTab(tabId))
+                          TextButton.icon(
+                            onPressed: () => _startQueueLoop(tabId),
+                            icon: const Icon(Icons.play_arrow, size: 14),
+                            label: const Text('Start new'),
+                            style: TextButton.styleFrom(
+                              visualDensity: VisualDensity.compact,
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 8,
+                              ),
+                              textStyle: const TextStyle(fontSize: 11),
+                            ),
+                          ),
+                      ] else if (_loopMode &&
+                          _queue.hasQueuedTasksForTab(tabId))
+                        TextButton.icon(
+                          onPressed: () => _startQueueLoop(tabId),
+                          icon: const Icon(Icons.play_arrow, size: 14),
+                          label: const Text('Start loop'),
+                          style: TextButton.styleFrom(
+                            visualDensity: VisualDensity.compact,
+                            padding: const EdgeInsets.symmetric(horizontal: 8),
+                            textStyle: const TextStyle(fontSize: 11),
+                          ),
+                        )
+                      else if (!_loopMode && _queue.hasPausedTasksForTab(tabId))
                         TextButton.icon(
                           onPressed: () => _queue.resumePending(tabId),
                           icon: const Icon(Icons.play_arrow, size: 14),
@@ -710,12 +1162,12 @@ class _BrowserShellState extends State<BrowserShell> {
             animation: Listenable.merge([_tabs, _queue]),
             builder: (context, _) {
               final activeTabId = _tabs.activeTabId;
-              final tasks = _queue.tasks
+              final tabTasks = _queue.tasks
                   .where((task) => task.tabId == activeTabId)
-                  .toList()
-                  .reversed
-                  .take(4)
                   .toList();
+              final tasks = _loopMode
+                  ? tabTasks.where((task) => task.deferred).toList()
+                  : tabTasks.reversed.take(4).toList();
               if (tasks.isEmpty) {
                 return const Center(
                   child: Text(
@@ -804,6 +1256,52 @@ class _BrowserShellState extends State<BrowserShell> {
                             ),
                           ),
                         ),
+                        if (_loopMode && _queue.canEditQueuedTask(task.id)) ...[
+                          IconButton(
+                            onPressed: () => _editQueuedTask(task),
+                            icon: const Icon(Icons.edit_outlined, size: 14),
+                            tooltip: 'Edit this queue message',
+                            visualDensity: VisualDensity.compact,
+                            constraints: const BoxConstraints.tightFor(
+                              width: 25,
+                              height: 25,
+                            ),
+                          ),
+                          IconButton(
+                            onPressed: _queue.canMoveQueuedTask(task.id, -1)
+                                ? () => _queue.moveQueuedTask(task.id, -1)
+                                : null,
+                            icon: const Icon(Icons.arrow_upward, size: 13),
+                            tooltip: 'Move message earlier',
+                            visualDensity: VisualDensity.compact,
+                            constraints: const BoxConstraints.tightFor(
+                              width: 23,
+                              height: 25,
+                            ),
+                          ),
+                          IconButton(
+                            onPressed: _queue.canMoveQueuedTask(task.id, 1)
+                                ? () => _queue.moveQueuedTask(task.id, 1)
+                                : null,
+                            icon: const Icon(Icons.arrow_downward, size: 13),
+                            tooltip: 'Move message later',
+                            visualDensity: VisualDensity.compact,
+                            constraints: const BoxConstraints.tightFor(
+                              width: 23,
+                              height: 25,
+                            ),
+                          ),
+                          IconButton(
+                            onPressed: () => _queue.removeQueuedTask(task.id),
+                            icon: const Icon(Icons.delete_outline, size: 14),
+                            tooltip: 'Remove this queue message',
+                            visualDensity: VisualDensity.compact,
+                            constraints: const BoxConstraints.tightFor(
+                              width: 25,
+                              height: 25,
+                            ),
+                          ),
+                        ],
                         if (task.error != null)
                           Tooltip(
                             message: task.error!,
@@ -813,18 +1311,19 @@ class _BrowserShellState extends State<BrowserShell> {
                               color: Color(0xFFE58A91),
                             ),
                           ),
-                        if (task.mode == TaskMode.loop)
+                        if (task.iteration > 0)
                           Text(
-                            '${task.iteration}/${task.maxIterations}',
+                            'R${task.iteration}',
                             style: const TextStyle(
                               fontSize: 10,
                               color: Colors.white54,
                             ),
                           ),
-                        if (task.status == TaskStatus.failed ||
-                            task.status == TaskStatus.interrupted ||
-                            task.status == TaskStatus.review ||
-                            task.status == TaskStatus.stopped)
+                        if (!task.deferred &&
+                            (task.status == TaskStatus.failed ||
+                                task.status == TaskStatus.interrupted ||
+                                task.status == TaskStatus.review ||
+                                task.status == TaskStatus.stopped))
                           IconButton(
                             onPressed: () => _queue.retry(task.id),
                             icon: const Icon(Icons.replay, size: 14),
@@ -835,7 +1334,8 @@ class _BrowserShellState extends State<BrowserShell> {
                               height: 26,
                             ),
                           ),
-                        if ((task.status == TaskStatus.queued ||
+                        if (!task.deferred &&
+                            (task.status == TaskStatus.queued ||
                                 task.status == TaskStatus.running) &&
                             !task.stopRequested)
                           IconButton(
@@ -861,28 +1361,6 @@ class _BrowserShellState extends State<BrowserShell> {
             },
           ),
         ),
-        if (_loopMode)
-          Padding(
-            padding: const EdgeInsets.fromLTRB(12, 2, 12, 4),
-            child: TextField(
-              controller: _criteriaController,
-              minLines: 1,
-              maxLines: 2,
-              decoration: const InputDecoration(
-                hintText: 'Acceptance criteria (required for loop mode)…',
-                hintStyle: TextStyle(fontSize: 11, color: Colors.white38),
-                isDense: true,
-                filled: true,
-                fillColor: Color(0xFF11141B),
-                contentPadding: EdgeInsets.symmetric(
-                  horizontal: 12,
-                  vertical: 8,
-                ),
-                border: OutlineInputBorder(borderSide: BorderSide.none),
-              ),
-              style: const TextStyle(fontSize: 12),
-            ),
-          ),
         Padding(
           padding: const EdgeInsets.fromLTRB(12, 5, 12, 10),
           child: Row(
@@ -896,8 +1374,8 @@ class _BrowserShellState extends State<BrowserShell> {
                   onSubmitted: (_) => _submitPrompt(),
                   decoration: InputDecoration(
                     hintText: _loopMode
-                        ? 'Describe the goal for the iterative loop…'
-                        : 'Add an instruction to the active DeepSeek session…',
+                        ? 'Add an instruction to the queue…'
+                        : 'Send an instruction to the active DeepSeek session…',
                     hintStyle: const TextStyle(
                       fontSize: 12,
                       color: Colors.white38,
@@ -921,7 +1399,7 @@ class _BrowserShellState extends State<BrowserShell> {
               FilledButton.icon(
                 onPressed: _submitPrompt,
                 icon: const Icon(Icons.arrow_upward, size: 16),
-                label: Text(_loopMode ? 'Start loop' : 'Queue'),
+                label: Text(_loopMode ? 'Add' : 'Queue'),
                 style: FilledButton.styleFrom(
                   padding: const EdgeInsets.symmetric(
                     horizontal: 14,

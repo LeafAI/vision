@@ -50,6 +50,11 @@ pkg: macos
 	# CI/runner shells may use umask 077; app bundles must remain readable by
 	# the logged-in user after Installer applies recommended ownership (root).
 	@chmod -R a+rX "$(PKG_ROOT)"
+	# Normalize signatures after permission changes, preserving the app sandbox entitlements.
+	@tmp_entitlements=$$(mktemp); \
+	  trap 'rm -f "$$tmp_entitlements"' EXIT; \
+	  codesign -d --entitlements :- "$(PKG_ROOT)/Applications/$(APP_NAME).app" > "$$tmp_entitlements" 2>/dev/null; \
+	  codesign --force --deep --entitlements "$$tmp_entitlements" --sign - "$(PKG_ROOT)/Applications/$(APP_NAME).app"
 	@bundle_id=$$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$(PKG_ROOT)/Applications/$(APP_NAME).app/Contents/Info.plist"); \
 	  test "$$bundle_id" = "$(BUNDLE_IDENTIFIER)" || { echo "Bundle identifier mismatch: expected $(BUNDLE_IDENTIFIER), got $$bundle_id" >&2; exit 1; }
 	@/usr/bin/pkgbuild --root "$(PKG_ROOT)" \
@@ -81,7 +86,11 @@ verify: pkg
 	  trap 'rm -f "$$tmp_entitlements"' EXIT; \
 	  codesign -d --entitlements :- "$(PKG_ROOT)/Applications/$(APP_NAME).app" > "$$tmp_entitlements" 2>/dev/null; \
 	  entitlement=$$(/usr/libexec/PlistBuddy -c 'Print :com.apple.security.network.client' "$$tmp_entitlements"); \
-	  test "$$entitlement" = "true" || { echo "App Sandbox outbound network entitlement is missing." >&2; exit 1; }
+	  test "$$entitlement" = "true" || { echo "App Sandbox outbound network entitlement is missing." >&2; exit 1; }; \
+	  workspace_entitlement=$$(/usr/libexec/PlistBuddy -c 'Print :com.apple.security.files.user-selected.read-write' "$$tmp_entitlements"); \
+	  test "$$workspace_entitlement" = "true" || { echo "App Sandbox user-selected workspace access entitlement is missing." >&2; exit 1; }; \
+	  bookmark_entitlement=$$(/usr/libexec/PlistBuddy -c 'Print :com.apple.security.files.bookmarks.app-scope' "$$tmp_entitlements"); \
+	  test "$$bookmark_entitlement" = "true" || { echo "App Sandbox app-scoped bookmark entitlement is missing." >&2; exit 1; }
 	@pkgutil --payload-files "$(PKG_FILE)" | grep -E '(^|/)Applications/$(APP_NAME)\.app/Contents/Info\.plist$$' >/dev/null
 	@tmp_dir=$$(mktemp -d); \
 	  trap 'rm -rf "$$tmp_dir"' EXIT; \
