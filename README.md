@@ -77,7 +77,7 @@ make pkg
 
 The output is `dist/vision_1.0.0_darwin.pkg` (the version is read from `pubspec.yaml`). The app bundle targets macOS 12.0 or newer. Inspect it with `make verify`, or install it with `make install`. To build only the Release app bundle, run `make macos`.
 
-The package is currently unsigned, matching the local-development package workflow used by Commander. It is suitable for local testing but is not a Developer ID–signed or notarized public release.
+The package is currently unsigned, matching the local-development package workflow used by Commander. It is suitable for local testing but is not a Developer ID–signed or notarized public release. The packaging target also normalizes bundle permissions so an app built under a restrictive shell `umask` remains readable and executable after installation by the root-owned Installer service.
 
 ## Session recovery and local data
 
