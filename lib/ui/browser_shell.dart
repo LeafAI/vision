@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_inappwebview_forge/flutter_inappwebview_forge.dart';
 
 import '../automation/browser_automation_service.dart';
@@ -32,7 +33,12 @@ class _BrowserShellState extends State<BrowserShell> {
   Future<void> _sessionSaveTail = Future<void>.value();
   bool _sessionReady = false;
   bool _loopMode = true;
-  int _loopMaxRounds = 5;
+  final TextEditingController _loopRoundsController = TextEditingController(
+    text: '5',
+  );
+  final TextEditingController _loopIntervalController = TextEditingController(
+    text: '0',
+  );
   List<BrowserRule> _rules = [];
   String? _notice;
   String? _lastSyncedTabId;
@@ -151,6 +157,8 @@ class _BrowserShellState extends State<BrowserShell> {
     _queue.dispose();
     _addressController.dispose();
     _promptController.dispose();
+    _loopRoundsController.dispose();
+    _loopIntervalController.dispose();
     super.dispose();
   }
 
@@ -194,11 +202,40 @@ class _BrowserShellState extends State<BrowserShell> {
     }
   }
 
-  void _startQueueLoop(String tabId) {
+  Future<void> _resumeQueueLoop(String runId) async {
     try {
-      final run = _queue.startQueueLoop(tabId, maxRounds: _loopMaxRounds);
+      final resumed = await _queue.resumeQueueLoop(runId);
+      if (resumed) {
+        _showNotice('Resumed the queue loop from the next unsent message.');
+      } else {
+        _showNotice('This queue loop is no longer in a resumable state.');
+      }
+    } catch (error) {
+      _showNotice('Could not resume queue loop: $error');
+    }
+  }
+
+  void _startQueueLoop(String tabId) {
+    final maxRounds = int.tryParse(_loopRoundsController.text.trim());
+    if (maxRounds == null || maxRounds < 1) {
+      _showNotice('Enter a positive whole number for maximum queue rounds.');
+      return;
+    }
+    final intervalSeconds = int.tryParse(_loopIntervalController.text.trim());
+    if (intervalSeconds == null || intervalSeconds < 0) {
       _showNotice(
-        'Started ${run.taskIds.length} queued instruction(s) for ${run.maxRounds} complete round(s).',
+        'Enter zero or a positive whole number for the message interval.',
+      );
+      return;
+    }
+    try {
+      final run = _queue.startQueueLoop(
+        tabId,
+        maxRounds: maxRounds,
+        intervalSeconds: intervalSeconds,
+      );
+      _showNotice(
+        'Started ${run.taskIds.length} queued instruction(s) for ${run.maxRounds} round(s), with a ${run.intervalSeconds}s interval.',
       );
     } catch (error) {
       _showNotice('Could not start queue loop: $error');
@@ -690,27 +727,59 @@ class _BrowserShellState extends State<BrowserShell> {
                   materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
                 ),
               ),
-              if (_loopMode)
-                DropdownButton<int>(
-                  value: _loopMaxRounds,
-                  isDense: true,
-                  underline: const SizedBox.shrink(),
-                  style: const TextStyle(fontSize: 11, color: Colors.white70),
-                  dropdownColor: const Color(0xFF252A35),
-                  items: List.generate(20, (index) => index + 1)
-                      .map(
-                        (count) => DropdownMenuItem(
-                          value: count,
-                          child: Text('$count round${count == 1 ? '' : 's'}'),
-                        ),
-                      )
-                      .toList(),
-                  onChanged: (value) {
-                    if (value != null) {
-                      setState(() => _loopMaxRounds = value);
-                    }
-                  },
+              if (_loopMode) ...[
+                const Text(
+                  'Max rounds',
+                  style: TextStyle(fontSize: 11, color: Colors.white70),
                 ),
+                const SizedBox(width: 5),
+                SizedBox(
+                  width: 66,
+                  child: TextField(
+                    controller: _loopRoundsController,
+                    keyboardType: TextInputType.number,
+                    inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(fontSize: 12, color: Colors.white),
+                    decoration: const InputDecoration(
+                      hintText: '5',
+                      hintStyle: TextStyle(color: Colors.white38),
+                      isDense: true,
+                      contentPadding: EdgeInsets.symmetric(
+                        horizontal: 7,
+                        vertical: 8,
+                      ),
+                      border: OutlineInputBorder(),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                const Text(
+                  'Delay (s)',
+                  style: TextStyle(fontSize: 11, color: Colors.white70),
+                ),
+                const SizedBox(width: 5),
+                SizedBox(
+                  width: 56,
+                  child: TextField(
+                    controller: _loopIntervalController,
+                    keyboardType: TextInputType.number,
+                    inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(fontSize: 12, color: Colors.white),
+                    decoration: const InputDecoration(
+                      hintText: '0',
+                      hintStyle: TextStyle(color: Colors.white38),
+                      isDense: true,
+                      contentPadding: EdgeInsets.symmetric(
+                        horizontal: 7,
+                        vertical: 8,
+                      ),
+                      border: OutlineInputBorder(),
+                    ),
+                  ),
+                ),
+              ],
               const Spacer(),
               AnimatedBuilder(
                 animation: Listenable.merge([_tabs, _queue]),
@@ -749,17 +818,56 @@ class _BrowserShellState extends State<BrowserShell> {
                             color: Color(0xFF9BB3FF),
                           ),
                         ),
-                        IconButton(
-                          onPressed: () => _queue.stopQueueLoop(run.id),
-                          icon: const Icon(
-                            Icons.stop_circle_outlined,
-                            size: 16,
+                        if (run.stopRequested) ...[
+                          const SizedBox(width: 8),
+                          const Text(
+                            'Pausing…',
+                            style: TextStyle(
+                              fontSize: 11,
+                              color: Color(0xFFE5B978),
+                            ),
                           ),
-                          tooltip: 'Stop the whole queue loop',
-                          visualDensity: VisualDensity.compact,
-                          constraints: const BoxConstraints.tightFor(
-                            width: 26,
-                            height: 26,
+                          const IconButton(
+                            onPressed: null,
+                            icon: Icon(Icons.hourglass_top, size: 16),
+                            tooltip: 'Waiting for the current response',
+                            visualDensity: VisualDensity.compact,
+                            constraints: BoxConstraints.tightFor(
+                              width: 26,
+                              height: 26,
+                            ),
+                          ),
+                        ] else
+                          IconButton(
+                            onPressed: () => _queue.pauseQueueLoop(run.id),
+                            icon: const Icon(
+                              Icons.pause_circle_outline,
+                              size: 16,
+                            ),
+                            tooltip: 'Pause queue loop after current response',
+                            visualDensity: VisualDensity.compact,
+                            constraints: const BoxConstraints.tightFor(
+                              width: 26,
+                              height: 26,
+                            ),
+                          ),
+                      ] else if (run?.status == QueueLoopStatus.paused) ...[
+                        const SizedBox(width: 8),
+                        Text(
+                          'Paused · Round ${run!.completedRounds + 1}/${run.maxRounds}',
+                          style: const TextStyle(
+                            fontSize: 11,
+                            color: Color(0xFFE5B978),
+                          ),
+                        ),
+                        TextButton.icon(
+                          onPressed: () => _resumeQueueLoop(run.id),
+                          icon: const Icon(Icons.play_arrow, size: 14),
+                          label: const Text('Resume'),
+                          style: TextButton.styleFrom(
+                            visualDensity: VisualDensity.compact,
+                            padding: const EdgeInsets.symmetric(horizontal: 8),
+                            textStyle: const TextStyle(fontSize: 11),
                           ),
                         ),
                       ] else if (run?.status ==
@@ -767,7 +875,7 @@ class _BrowserShellState extends State<BrowserShell> {
                         const SizedBox(width: 8),
                         const Tooltip(
                           message:
-                              'Inspect the current conversation before manually restarting; the last prompt may already have been sent.',
+                              'The current prompt may have been submitted without a confirmed response. Inspect DeepSeek before manually retrying to avoid duplicates.',
                           child: Icon(
                             Icons.warning_amber_rounded,
                             size: 16,
@@ -966,10 +1074,11 @@ class _BrowserShellState extends State<BrowserShell> {
                               color: Colors.white54,
                             ),
                           ),
-                        if (task.status == TaskStatus.failed ||
-                            task.status == TaskStatus.interrupted ||
-                            task.status == TaskStatus.review ||
-                            task.status == TaskStatus.stopped)
+                        if (!task.deferred &&
+                            (task.status == TaskStatus.failed ||
+                                task.status == TaskStatus.interrupted ||
+                                task.status == TaskStatus.review ||
+                                task.status == TaskStatus.stopped))
                           IconButton(
                             onPressed: () => _queue.retry(task.id),
                             icon: const Icon(Icons.replay, size: 14),
@@ -980,7 +1089,8 @@ class _BrowserShellState extends State<BrowserShell> {
                               height: 26,
                             ),
                           ),
-                        if ((task.status == TaskStatus.queued ||
+                        if (!task.deferred &&
+                            (task.status == TaskStatus.queued ||
                                 task.status == TaskStatus.running) &&
                             !task.stopRequested)
                           IconButton(

@@ -72,6 +72,7 @@ void main() {
               tabId: 'tab-1',
               taskIds: [first.id, second.id],
               maxRounds: 7,
+              intervalSeconds: 12,
             )
             ..currentRound = 2
             ..currentTaskIndex = 1
@@ -90,6 +91,7 @@ void main() {
       final saved = restored!.queueLoops.single;
 
       expect(saved.maxRounds, 7);
+      expect(saved.intervalSeconds, 12);
       expect(saved.taskIds, [first.id, second.id]);
       expect(saved.currentRound, 2);
       expect(saved.currentTaskIndex, 1);

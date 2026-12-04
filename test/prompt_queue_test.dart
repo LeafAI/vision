@@ -10,6 +10,7 @@ class FakeAdapter implements PromptAdapter {
   int rollovers = 0;
   int failWithContext = 0;
   final List<String> received = [];
+  final List<DateTime> receivedAt = [];
   final List<String> scriptedResponses = [];
   Completer<void>? gate;
   @override
@@ -19,6 +20,7 @@ class FakeAdapter implements PromptAdapter {
     active++;
     if (active > maxActive) maxActive = active;
     received.add(prompt);
+    receivedAt.add(DateTime.now());
     try {
       await gate?.future;
       if (failWithContext > 0) {
@@ -130,6 +132,85 @@ void main() {
       expect(queue.canEditQueuedTask(first.id), isFalse);
     });
 
+    test('accepts positive whole-number round counts above twenty', () async {
+      final repeatedTask = queue.enqueueDeferred(
+        'tab-1',
+        'Repeat this instruction',
+      );
+      final run = queue.startQueueLoop('tab-1', maxRounds: 21);
+      await queue.waitForIdle('tab-1');
+
+      expect(run.status, QueueLoopStatus.completed);
+      expect(run.maxRounds, 21);
+      expect(run.completedRounds, 21);
+      expect(adapter.received, hasLength(21));
+      expect(QueueLoopRun.fromJson(run.toJson()).maxRounds, 21);
+      expect(AutomationTask.fromJson(repeatedTask.toJson()).iteration, 21);
+    });
+
+    test('rejects invalid queue rounds and negative message intervals', () {
+      queue.enqueueDeferred('tab-1', 'A queued instruction');
+      expect(
+        () => queue.startQueueLoop('tab-1', maxRounds: 0),
+        throwsArgumentError,
+      );
+      expect(
+        () => queue.startQueueLoop('tab-1', maxRounds: -1),
+        throwsArgumentError,
+      );
+      expect(
+        () => queue.startQueueLoop('tab-1', intervalSeconds: -1),
+        throwsArgumentError,
+      );
+    });
+
+    test(
+      'waits the configured interval before sending the next message',
+      () async {
+        queue.enqueueDeferred('tab-1', 'First message');
+        queue.enqueueDeferred('tab-1', 'Second message');
+        final run = queue.startQueueLoop(
+          'tab-1',
+          maxRounds: 1,
+          intervalSeconds: 1,
+        );
+        await queue.waitForIdle('tab-1');
+
+        expect(run.intervalSeconds, 1);
+        expect(adapter.received, hasLength(2));
+        expect(
+          adapter.receivedAt[1].difference(adapter.receivedAt[0]),
+          greaterThanOrEqualTo(const Duration(milliseconds: 900)),
+        );
+      },
+    );
+
+    test(
+      'pausing during an inter-message delay skips the next instruction until resumed',
+      () async {
+        final first = queue.enqueueDeferred('tab-1', 'First message');
+        final second = queue.enqueueDeferred('tab-1', 'Second message');
+        final run = queue.startQueueLoop(
+          'tab-1',
+          maxRounds: 2,
+          intervalSeconds: 5,
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+
+        expect(first.status, TaskStatus.completed);
+        expect(queue.pauseQueueLoop(run.id), isTrue);
+        await queue.waitForIdle('tab-1');
+
+        expect(run.status, QueueLoopStatus.paused);
+        expect(second.status, TaskStatus.queued);
+        expect(adapter.received, hasLength(1));
+        expect(await queue.resumeQueueLoop(run.id), isTrue);
+        await queue.waitForIdle('tab-1');
+        expect(run.status, QueueLoopStatus.completed);
+        expect(adapter.received, hasLength(4));
+      },
+    );
+
     test(
       'whole-queue loop excludes instructions submitted in one-shot mode',
       () async {
@@ -182,7 +263,7 @@ void main() {
     );
 
     test(
-      'stops a whole queue loop after the current instruction response',
+      'pauses and resumes a whole queue loop after the current instruction response',
       () async {
         final gate = Completer<void>();
         adapter.gate = gate;
@@ -198,10 +279,153 @@ void main() {
         gate.complete();
         await queue.waitForIdle('tab-1');
 
-        expect(run.status, QueueLoopStatus.stopped);
-        expect(first.status, TaskStatus.stopped);
+        expect(run.status, QueueLoopStatus.paused);
+        expect(first.status, TaskStatus.completed);
+        expect(first.iteration, 1);
         expect(second.status, TaskStatus.queued);
+        expect(run.currentTaskIndex, 1);
         expect(adapter.received, hasLength(1));
+
+        expect(await queue.resumeQueueLoop(run.id), isTrue);
+        await queue.waitForIdle('tab-1');
+        expect(run.status, QueueLoopStatus.completed);
+        expect(first.iteration, 5);
+        expect(second.iteration, 5);
+        expect(adapter.received, hasLength(10));
+      },
+    );
+
+    test(
+      'pausing before website submission safely retries that same item',
+      () async {
+        final beforePromptGate = Completer<void>();
+        final guarded = PromptQueue(
+          adapterForTab: (_) => adapter,
+          uriForTab: (_) => Uri.parse('https://chat.deepseek.com/'),
+          beforePrompt: (_) => beforePromptGate.future,
+        );
+        addTearDown(guarded.dispose);
+        final first = guarded.enqueueDeferred('tab-1', 'First message');
+        final second = guarded.enqueueDeferred('tab-1', 'Second message');
+        final run = guarded.startQueueLoop('tab-1', maxRounds: 1);
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+
+        expect(guarded.pauseQueueLoop(run.id), isTrue);
+        beforePromptGate.complete();
+        await guarded.waitForIdle('tab-1');
+        expect(run.status, QueueLoopStatus.paused);
+        expect(run.currentTaskIndex, 0);
+        expect(first.status, TaskStatus.queued);
+        expect(first.submissionStarted, isFalse);
+        expect(adapter.received, isEmpty);
+
+        expect(await guarded.resumeQueueLoop(run.id), isTrue);
+        await guarded.waitForIdle('tab-1');
+        expect(run.status, QueueLoopStatus.completed);
+        expect(adapter.received, hasLength(2));
+        expect(first.status, TaskStatus.completed);
+        expect(second.status, TaskStatus.completed);
+      },
+    );
+
+    test('pauses a scheduled queue before submission and resumes it', () async {
+      final first = queue.enqueueDeferred('tab-1', 'First message');
+      final second = queue.enqueueDeferred('tab-1', 'Second message');
+      final run = queue.startQueueLoop('tab-1', maxRounds: 1);
+
+      expect(queue.pauseQueueLoop(run.id), isTrue);
+      await queue.waitForIdle('tab-1');
+      expect(run.status, QueueLoopStatus.paused);
+      expect(adapter.received, isEmpty);
+
+      expect(await queue.resumeQueueLoop(run.id), isTrue);
+      await queue.waitForIdle('tab-1');
+      expect(run.status, QueueLoopStatus.completed);
+      expect(adapter.received, hasLength(2));
+      expect(first.status, TaskStatus.completed);
+      expect(second.status, TaskStatus.completed);
+    });
+
+    test(
+      'restores a queued loop as paused and resumes it explicitly',
+      () async {
+        final task = AutomationTask(
+          id: 'tab-7-task-1',
+          tabId: 'tab-7',
+          prompt: 'Restore this queued instruction',
+          deferred: true,
+        );
+        final run = QueueLoopRun(
+          id: 'tab-7-loop-1',
+          tabId: 'tab-7',
+          taskIds: [task.id],
+          maxRounds: 1,
+          intervalSeconds: 3,
+        );
+        final restored = PromptQueue(
+          adapterForTab: (_) => adapter,
+          uriForTab: (_) => Uri.parse('https://chat.deepseek.com/'),
+        );
+        addTearDown(restored.dispose);
+
+        restored.restoreTasks([task]);
+        restored.restoreQueueLoops([run]);
+        expect(run.status, QueueLoopStatus.paused);
+        expect(run.intervalSeconds, 3);
+        expect(adapter.received, isEmpty);
+
+        expect(await restored.resumeQueueLoop(run.id), isTrue);
+        await restored.waitForIdle('tab-7');
+        expect(run.status, QueueLoopStatus.completed);
+        expect(adapter.received, hasLength(1));
+      },
+    );
+
+    test(
+      'migrates a stopped run with a confirmed response to resumable state',
+      () async {
+        final completed =
+            AutomationTask(
+                id: 'tab-8-task-1',
+                tabId: 'tab-8',
+                prompt: 'Already responded',
+                deferred: true,
+              )
+              ..status = TaskStatus.stopped
+              ..response = 'The first message finished'
+              ..submissionStarted = true;
+        final next = AutomationTask(
+          id: 'tab-8-task-2',
+          tabId: 'tab-8',
+          prompt: 'Next message',
+          deferred: true,
+        );
+        final run = QueueLoopRun(
+          id: 'tab-8-loop-1',
+          tabId: 'tab-8',
+          taskIds: [completed.id, next.id],
+          maxRounds: 2,
+        )..status = QueueLoopStatus.stopped;
+        final restored = PromptQueue(
+          adapterForTab: (_) => adapter,
+          uriForTab: (_) => Uri.parse('https://chat.deepseek.com/'),
+        );
+        addTearDown(restored.dispose);
+
+        restored.restoreTasks([completed, next]);
+        restored.restoreQueueLoops([run]);
+        expect(run.status, QueueLoopStatus.paused);
+        expect(run.currentTaskIndex, 1);
+        expect(completed.status, TaskStatus.completed);
+        expect(completed.iterationResponses, ['The first message finished']);
+
+        expect(await restored.resumeQueueLoop(run.id), isTrue);
+        await restored.waitForIdle('tab-8');
+        expect(run.status, QueueLoopStatus.completed);
+        expect(adapter.received, hasLength(3));
+        expect(adapter.received[0], contains('Next message'));
+        expect(adapter.received[1], contains('Queue loop round 2/2'));
+        expect(adapter.received[1], contains('Already responded'));
       },
     );
 

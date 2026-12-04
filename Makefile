@@ -50,6 +50,11 @@ pkg: macos
 	# CI/runner shells may use umask 077; app bundles must remain readable by
 	# the logged-in user after Installer applies recommended ownership (root).
 	@chmod -R a+rX "$(PKG_ROOT)"
+	# Normalize signatures after permission changes, preserving the app sandbox entitlements.
+	@tmp_entitlements=$$(mktemp); \
+	  trap 'rm -f "$$tmp_entitlements"' EXIT; \
+	  codesign -d --entitlements :- "$(PKG_ROOT)/Applications/$(APP_NAME).app" > "$$tmp_entitlements" 2>/dev/null; \
+	  codesign --force --deep --entitlements "$$tmp_entitlements" --sign - "$(PKG_ROOT)/Applications/$(APP_NAME).app"
 	@bundle_id=$$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$(PKG_ROOT)/Applications/$(APP_NAME).app/Contents/Info.plist"); \
 	  test "$$bundle_id" = "$(BUNDLE_IDENTIFIER)" || { echo "Bundle identifier mismatch: expected $(BUNDLE_IDENTIFIER), got $$bundle_id" >&2; exit 1; }
 	@/usr/bin/pkgbuild --root "$(PKG_ROOT)" \

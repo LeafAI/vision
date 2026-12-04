@@ -21,11 +21,18 @@ enum TaskStatus {
 
 enum TaskMode { single, loop }
 
+int _positiveOrDefault(int? value, int fallback) =>
+    value == null || value < 1 ? fallback : value;
+
+int _nonNegativeOrDefault(int? value, int fallback) =>
+    value == null || value < 0 ? fallback : value;
+
 enum QueueLoopStatus {
   queued,
   running,
   completed,
   failed,
+  paused,
   stopped,
   interrupted,
 }
@@ -36,6 +43,7 @@ class QueueLoopRun {
     required this.tabId,
     required List<String> taskIds,
     required this.maxRounds,
+    this.intervalSeconds = 0,
     DateTime? createdAt,
   }) : taskIds = List.unmodifiable(taskIds),
        createdAt = createdAt ?? DateTime.now();
@@ -44,6 +52,7 @@ class QueueLoopRun {
   final String tabId;
   final List<String> taskIds;
   final int maxRounds;
+  final int intervalSeconds;
   final DateTime createdAt;
   int currentRound = 1;
   int currentTaskIndex = 0;
@@ -57,6 +66,7 @@ class QueueLoopRun {
     'tabId': tabId,
     'taskIds': taskIds,
     'maxRounds': maxRounds,
+    'intervalSeconds': intervalSeconds,
     'createdAt': createdAt.toIso8601String(),
     'currentRound': currentRound,
     'currentTaskIndex': currentTaskIndex,
@@ -85,7 +95,11 @@ class QueueLoopRun {
       id: id,
       tabId: tabId,
       taskIds: taskIds.cast<String>(),
-      maxRounds: ((json['maxRounds'] as num?)?.toInt() ?? 5).clamp(1, 20),
+      maxRounds: _positiveOrDefault((json['maxRounds'] as num?)?.toInt(), 5),
+      intervalSeconds: _nonNegativeOrDefault(
+        (json['intervalSeconds'] as num?)?.toInt(),
+        0,
+      ),
       createdAt: createdAt,
     );
     run.currentRound = ((json['currentRound'] as num?)?.toInt() ?? 1).clamp(
@@ -134,6 +148,7 @@ class AutomationTask {
   String? error;
   int attempts = 0;
   bool stopRequested = false;
+  bool submissionStarted = false;
 
   Map<String, dynamic> toJson() => {
     'id': id,
@@ -150,6 +165,7 @@ class AutomationTask {
     'iteration': iteration,
     'iterationResponses': iterationResponses,
     'stopRequested': stopRequested,
+    'submissionStarted': submissionStarted,
     'deferred': deferred,
   };
 
@@ -191,10 +207,13 @@ class AutomationTask {
     task.error = json['error'] as String?;
     task.attempts = (json['attempts'] as num?)?.toInt() ?? 0;
     task.stopRequested = json['stopRequested'] == true;
-    task.iteration = ((json['iteration'] as num?)?.toInt() ?? 0).clamp(
-      0,
-      task.maxIterations,
-    );
+    task.submissionStarted = json['submissionStarted'] == true;
+    final savedIteration = (json['iteration'] as num?)?.toInt() ?? 0;
+    task.iteration = savedIteration < 0
+        ? 0
+        : task.deferred
+        ? savedIteration
+        : savedIteration.clamp(0, task.maxIterations);
     final savedResponses = json['iterationResponses'];
     if (savedResponses is List) {
       task.iterationResponses.addAll(
@@ -257,6 +276,7 @@ class PromptQueue extends ChangeNotifier {
       if (run.tabId == tabId &&
           (run.status == QueueLoopStatus.queued ||
               run.status == QueueLoopStatus.running ||
+              run.status == QueueLoopStatus.paused ||
               run.status == QueueLoopStatus.interrupted)) {
         return run;
       }
@@ -303,6 +323,40 @@ class PromptQueue extends ChangeNotifier {
         run.error =
             'The app closed during this queue loop. Check the current DeepSeek response before restarting the cycle.';
         run.stopRequested = false;
+      } else if (run.status == QueueLoopStatus.queued) {
+        run.status = QueueLoopStatus.paused;
+        run.error = 'Queue loop was paused before its runner started.';
+        run.stopRequested = false;
+      } else if (run.status == QueueLoopStatus.stopped) {
+        // Migrate queue runs stopped by older builds into the resumable state
+        // only when the last in-flight instruction has a confirmed response.
+        final currentTask = run.currentTaskIndex < run.taskIds.length
+            ? _taskById(run.taskIds[run.currentTaskIndex])
+            : null;
+        if (currentTask?.response != null) {
+          currentTask!.status = TaskStatus.completed;
+          currentTask.stopRequested = false;
+          currentTask.error = null;
+          currentTask.iteration = run.currentRound;
+          currentTask.iterationResponses.add(currentTask.response!);
+          run.currentTaskIndex++;
+          if (run.currentTaskIndex >= run.taskIds.length) {
+            run.completedRounds = run.currentRound;
+            run.currentRound++;
+            run.currentTaskIndex = 0;
+          }
+          run.status = QueueLoopStatus.paused;
+          run.error = 'Queue loop paused; resume from the next unsent message.';
+        } else if (currentTask == null ||
+            currentTask.status == TaskStatus.queued) {
+          run.status = QueueLoopStatus.paused;
+          run.error = 'Queue loop paused before the next message was sent.';
+        } else {
+          run.status = QueueLoopStatus.interrupted;
+          run.error =
+              'The current message may have been submitted. Inspect DeepSeek before retrying.';
+        }
+        run.stopRequested = false;
       }
       _queueLoops.add(run);
       final suffix = int.tryParse(run.id.split('-').last) ?? 0;
@@ -323,7 +377,8 @@ class PromptQueue extends ChangeNotifier {
           (run) =>
               run.tabId == tabId &&
               (run.status == QueueLoopStatus.queued ||
-                  run.status == QueueLoopStatus.running) &&
+                  run.status == QueueLoopStatus.running ||
+                  run.status == QueueLoopStatus.paused) &&
               run.taskIds.contains(task.id),
         ),
   );
@@ -525,10 +580,25 @@ class PromptQueue extends ChangeNotifier {
   }
 
   /// Runs every currently queued item for a tab in FIFO order, then repeats
-  /// the full batch until maxRounds have completed or the run is stopped.
-  QueueLoopRun startQueueLoop(String tabId, {int maxRounds = 5}) {
-    if (maxRounds < 1 || maxRounds > 20) {
-      throw RangeError.range(maxRounds, 1, 20, 'maxRounds');
+  /// the full batch until maxRounds have completed or the run is paused.
+  QueueLoopRun startQueueLoop(
+    String tabId, {
+    int maxRounds = 5,
+    int intervalSeconds = 0,
+  }) {
+    if (maxRounds < 1) {
+      throw ArgumentError.value(
+        maxRounds,
+        'maxRounds',
+        'Must be a positive whole number.',
+      );
+    }
+    if (intervalSeconds < 0) {
+      throw ArgumentError.value(
+        intervalSeconds,
+        'intervalSeconds',
+        'Must be zero or a positive whole number.',
+      );
     }
     if (queueLoopForTab(tabId) != null) {
       throw StateError('A queue loop is already active for this tab.');
@@ -553,6 +623,7 @@ class PromptQueue extends ChangeNotifier {
       tabId: tabId,
       taskIds: taskIds,
       maxRounds: maxRounds,
+      intervalSeconds: intervalSeconds,
     );
     _queueLoops.add(run);
     _notify();
@@ -560,8 +631,9 @@ class PromptQueue extends ChangeNotifier {
     return run;
   }
 
-  /// Requests the complete queue cycle to stop after the current response.
-  bool stopQueueLoop(String runId) {
+  /// Pauses the queue after the current website response has returned.
+  /// A submitted prompt is allowed to finish so the next resume never repeats it.
+  bool pauseQueueLoop(String runId) {
     QueueLoopRun? run;
     for (final candidate in _queueLoops) {
       if (candidate.id == runId) {
@@ -577,14 +649,40 @@ class PromptQueue extends ChangeNotifier {
     }
     run.stopRequested = true;
     if (run.status == QueueLoopStatus.queued) {
-      run.status = QueueLoopStatus.stopped;
-      run.error = 'Queue loop stopped before sending any instructions.';
+      run.stopRequested = false;
+      run.status = QueueLoopStatus.paused;
+      run.error = 'Queue loop paused before sending the next instruction.';
     } else if (run.currentTaskIndex < run.taskIds.length) {
       final taskId = run.taskIds[run.currentTaskIndex];
       final task = _taskById(taskId);
       if (task?.status == TaskStatus.running) task!.stopRequested = true;
     }
     _notify();
+    return true;
+  }
+
+  /// Backwards-compatible alias; stopping a queue loop now means pausing it.
+  bool stopQueueLoop(String runId) => pauseQueueLoop(runId);
+
+  /// Resumes a paused queue at its next unsent instruction. It waits for the
+  /// previous runner future to release its per-tab slot before scheduling again.
+  Future<bool> resumeQueueLoop(String runId) async {
+    QueueLoopRun? run;
+    for (final candidate in _queueLoops) {
+      if (candidate.id == runId) {
+        run = candidate;
+        break;
+      }
+    }
+    if (run == null || run.status != QueueLoopStatus.paused) return false;
+    final pending = _tails[run.tabId];
+    if (pending != null) await pending;
+    if (run.status != QueueLoopStatus.paused) return false;
+    run.stopRequested = false;
+    run.status = QueueLoopStatus.queued;
+    run.error = null;
+    _notify();
+    _scheduleQueueLoop(run);
     return true;
   }
 
@@ -609,7 +707,11 @@ class PromptQueue extends ChangeNotifier {
   }
 
   Future<void> _executeQueueLoop(QueueLoopRun run) async {
-    if (run.stopRequested || run.status == QueueLoopStatus.stopped) return;
+    if (run.stopRequested ||
+        run.status == QueueLoopStatus.paused ||
+        run.status == QueueLoopStatus.stopped) {
+      return;
+    }
     run.status = QueueLoopStatus.running;
     _notify();
     try {
@@ -619,8 +721,9 @@ class PromptQueue extends ChangeNotifier {
         run.currentRound = round;
         for (var index = startIndex; index < run.taskIds.length; index++) {
           if (run.stopRequested) {
-            run.status = QueueLoopStatus.stopped;
-            run.error = 'Queue loop stopped at the user’s request.';
+            run.stopRequested = false;
+            run.status = QueueLoopStatus.paused;
+            run.error = 'Queue loop paused at the user’s request.';
             return;
           }
           run.currentTaskIndex = index;
@@ -639,14 +742,35 @@ class PromptQueue extends ChangeNotifier {
           }
           task.status = TaskStatus.queued;
           task.stopRequested = false;
+          task.submissionStarted = false;
           task.error = null;
           task.response = null;
           _notify();
           final prompt = _queueRoundPrompt(task.prompt, round, run.maxRounds);
           await _execute(task, promptOverride: prompt);
+          if (task.status == TaskStatus.stopped && task.response != null) {
+            // The active website turn returned before the pause request was
+            // observed. Treat it as consumed so resume proceeds to next item.
+            task.status = TaskStatus.completed;
+            task.stopRequested = false;
+            task.error = null;
+          }
           if (task.status == TaskStatus.stopped) {
-            run.status = QueueLoopStatus.stopped;
-            run.error = task.error;
+            run.stopRequested = false;
+            if (!task.submissionStarted) {
+              // The pause landed before an actual website submission. Keep
+              // the cursor here so this same item can be safely resumed.
+              task.status = TaskStatus.queued;
+              task.stopRequested = false;
+              task.error = null;
+              run.status = QueueLoopStatus.paused;
+              run.error =
+                  'Queue loop paused before submitting this instruction.';
+            } else {
+              run.status = QueueLoopStatus.interrupted;
+              run.error =
+                  'The current instruction did not return a response. Inspect DeepSeek before retrying to avoid duplicate submission.';
+            }
             return;
           }
           if (task.status != TaskStatus.completed) {
@@ -662,6 +786,23 @@ class PromptQueue extends ChangeNotifier {
           }
           run.currentTaskIndex = index + 1;
           _notify();
+          if (run.stopRequested) {
+            run.stopRequested = false;
+            run.status = QueueLoopStatus.paused;
+            run.error = 'Queue loop paused at the user’s request.';
+            return;
+          }
+          final isLastMessage =
+              round == run.maxRounds && index == run.taskIds.length - 1;
+          if (!isLastMessage && run.intervalSeconds > 0) {
+            final shouldContinue = await _waitBeforeNextMessage(run);
+            if (!shouldContinue) {
+              run.stopRequested = false;
+              run.status = QueueLoopStatus.paused;
+              run.error = 'Queue loop paused during the inter-message delay.';
+              return;
+            }
+          }
         }
         run.completedRounds = round;
         run.currentRound = round + 1;
@@ -675,6 +816,19 @@ class PromptQueue extends ChangeNotifier {
     } finally {
       _notify();
     }
+  }
+
+  Future<bool> _waitBeforeNextMessage(QueueLoopRun run) async {
+    final deadline = DateTime.now().add(Duration(seconds: run.intervalSeconds));
+    const pollInterval = Duration(milliseconds: 100);
+    while (!run.stopRequested) {
+      final remaining = deadline.difference(DateTime.now());
+      if (remaining <= Duration.zero) return true;
+      await Future<void>.delayed(
+        remaining < pollInterval ? remaining : pollInterval,
+      );
+    }
+    return false;
   }
 
   String _queueRoundPrompt(String prompt, int round, int maxRounds) =>
@@ -742,6 +896,7 @@ class PromptQueue extends ChangeNotifier {
 
   Future<void> _execute(AutomationTask task, {String? promptOverride}) async {
     if (task.stopRequested || task.status == TaskStatus.stopped) return;
+    task.submissionStarted = false;
     task.status = TaskStatus.running;
     _notify();
     try {
@@ -787,6 +942,7 @@ class PromptQueue extends ChangeNotifier {
           if (task.mode == TaskMode.loop) {
             await _executeLoopIteration(adapter, task);
           } else {
+            task.submissionStarted = true;
             task.response = await adapter.runPrompt(
               task.tabId,
               promptOverride ?? task.prompt,
@@ -837,6 +993,7 @@ class PromptQueue extends ChangeNotifier {
       task.iteration++;
       task.attempts++;
       final prompt = _buildLoopPrompt(task);
+      task.submissionStarted = true;
       late final String response;
       try {
         response = await adapter.runPrompt(task.tabId, prompt);
