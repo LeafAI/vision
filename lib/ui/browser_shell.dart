@@ -1,0 +1,821 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:flutter/material.dart';
+import 'package:flutter_inappwebview_forge/flutter_inappwebview_forge.dart';
+
+import '../automation/browser_automation_service.dart';
+import '../automation/browser_rules.dart';
+import '../automation/deepseek_adapter.dart';
+import '../automation/prompt_queue.dart';
+import '../browser/browser_tab_manager.dart';
+import '../models/browser_tab.dart';
+import '../persistence/browser_session_store.dart';
+
+class BrowserShell extends StatefulWidget {
+  const BrowserShell({super.key});
+  @override
+  State<BrowserShell> createState() => _BrowserShellState();
+}
+
+class _BrowserShellState extends State<BrowserShell> {
+  late final BrowserTabManager _tabs;
+  late final BrowserAutomationService _automation;
+  late final DeepSeekAdapter _deepSeek;
+  late final PromptQueue _queue;
+  late final BrowserRuleStore _ruleStore;
+  late final BrowserRuleEngine _ruleEngine;
+  late final BrowserSessionStore _sessionStore;
+  final TextEditingController _addressController = TextEditingController();
+  final TextEditingController _promptController = TextEditingController();
+  Timer? _sessionSaveTimer;
+  Future<void> _sessionSaveTail = Future<void>.value();
+  bool _sessionReady = false;
+  List<BrowserRule> _rules = [];
+  String? _notice;
+  String? _lastSyncedTabId;
+  String? _lastSyncedUrl;
+
+  @override
+  void initState() {
+    super.initState();
+    _tabs = BrowserTabManager(createInitialTab: false);
+    _automation = BrowserAutomationService(_tabs);
+    _deepSeek = DeepSeekAdapter(_automation);
+    _ruleStore = BrowserRuleStore();
+    _ruleEngine = BrowserRuleEngine(_automation);
+    _sessionStore = BrowserSessionStore();
+    _queue = PromptQueue(
+      adapterForTab: (_) => _deepSeek,
+      uriForTab: (id) {
+        final url = _tabs.tabById(id)?.url;
+        return url == null ? null : Uri.tryParse(url);
+      },
+      beforePrompt: (id) => _runRules(id, RuleTrigger.beforePrompt),
+    );
+    _tabs.addListener(_syncAddress);
+    unawaited(_loadRules());
+    unawaited(_restoreSession());
+  }
+
+  Future<void> _restoreSession() async {
+    try {
+      final session = await _sessionStore.load();
+      if (!mounted) return;
+      if (session == null) {
+        _tabs.openTab(defaultBrowserUrl);
+      } else {
+        _tabs.restoreSession(session.tabs, session.activeTabId);
+        _queue.restoreTasks(session.tasks);
+        final paused = _queue.tasks
+            .where(
+              (task) =>
+                  task.status == TaskStatus.queued ||
+                  task.status == TaskStatus.interrupted,
+            )
+            .length;
+        _notice = paused == 0
+            ? 'Restored ${_tabs.tabs.length} browser tab(s).'
+            : 'Restored ${_tabs.tabs.length} tab(s). $paused queued instruction(s) are paused; resume when ready.';
+      }
+    } catch (error) {
+      if (!mounted) return;
+      _tabs.openTab(defaultBrowserUrl);
+      _notice = 'Could not restore the previous browser session: $error';
+    }
+    if (!mounted) return;
+    _tabs.addListener(_scheduleSessionSave);
+    _queue.addListener(_scheduleSessionSave);
+    _syncAddress();
+    if (mounted) setState(() => _sessionReady = true);
+    _scheduleSessionSave();
+  }
+
+  void _scheduleSessionSave() {
+    if (!_sessionReady) return;
+    _sessionSaveTimer?.cancel();
+    _sessionSaveTimer = Timer(
+      const Duration(milliseconds: 400),
+      () => unawaited(_saveSessionNow()),
+    );
+  }
+
+  Future<void> _saveSessionNow() {
+    final snapshot = BrowserSession(
+      tabs: _tabs.tabs,
+      activeTabId: _tabs.activeTabId,
+      tasks: _queue.tasks,
+    );
+    final save = _sessionSaveTail
+        .catchError((Object _) {})
+        .then((_) => _sessionStore.save(snapshot));
+    _sessionSaveTail = save.catchError((Object error) {
+      _showNotice('Could not save browser session: $error');
+    });
+    return _sessionSaveTail;
+  }
+
+  Future<void> _loadRules() async {
+    try {
+      final rules = await _ruleStore.load();
+      if (mounted) setState(() => _rules = rules);
+    } catch (error) {
+      _showNotice('Could not load browser rules: $error');
+    }
+  }
+
+  void _syncAddress() {
+    final tab = _tabs.activeTab;
+    if (tab == null) return;
+    if (_lastSyncedTabId != tab.id || _lastSyncedUrl != tab.url) {
+      _lastSyncedTabId = tab.id;
+      _lastSyncedUrl = tab.url;
+      _addressController.text = tab.url;
+    }
+  }
+
+  @override
+  void dispose() {
+    _sessionSaveTimer?.cancel();
+    if (_sessionReady) unawaited(_saveSessionNow());
+    _tabs.removeListener(_syncAddress);
+    _tabs.removeListener(_scheduleSessionSave);
+    _queue.removeListener(_scheduleSessionSave);
+    _tabs.dispose();
+    _queue.dispose();
+    _addressController.dispose();
+    _promptController.dispose();
+    super.dispose();
+  }
+
+  void _showNotice(String message) {
+    if (!mounted) return;
+    setState(() => _notice = message);
+  }
+
+  Future<void> _navigate() async {
+    try {
+      await _tabs.navigate(_addressController.text);
+      if (mounted) FocusScope.of(context).unfocus();
+    } on FormatException catch (error) {
+      _showNotice(error.message.toString());
+    } catch (error) {
+      _showNotice('Navigation failed: $error');
+    }
+  }
+
+  Future<void> _submitPrompt() async {
+    final tab = _tabs.activeTab;
+    final prompt = _promptController.text.trim();
+    if (tab == null || prompt.isEmpty) return;
+    final uri = Uri.tryParse(tab.url);
+    if (uri == null || !_deepSeek.supports(uri)) {
+      _showNotice(
+        'Prompt automation is currently enabled on DeepSeek tabs. Additional website adapters can be added independently.',
+      );
+      return;
+    }
+    try {
+      _queue.enqueue(tab.id, prompt);
+      _promptController.clear();
+      FocusScope.of(context).unfocus();
+    } catch (error) {
+      _showNotice('Could not enqueue prompt: $error');
+    }
+  }
+
+  Future<void> _runRules(String tabId, RuleTrigger trigger) async {
+    final tab = _tabs.tabById(tabId);
+    if (tab == null) return;
+    final uri = Uri.tryParse(tab.url);
+    if (uri == null) return;
+    try {
+      final outputs = await _ruleEngine.run(
+        tabId: tabId,
+        uri: uri,
+        trigger: trigger,
+        rules: _rules,
+      );
+      if (outputs.isNotEmpty) {
+        _showNotice(outputs.join('\n').characters.take(500).toString());
+      }
+    } catch (error) {
+      _showNotice('Browser rule failed: $error');
+      if (trigger == RuleTrigger.beforePrompt) rethrow;
+    }
+  }
+
+  Future<void> _editRules() async {
+    final controller = TextEditingController(
+      text: JsonEncoder.withIndent(
+        '  ',
+      ).convert(_rules.map((rule) => rule.toJson()).toList()),
+    );
+    final rules = await showDialog<List<BrowserRule>>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Browser rules'),
+        content: SizedBox(
+          width: 680,
+          height: 460,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                'Rules are JSON and run on matching page loads or before prompts. Supported actions: click, fill, waitFor, readText.',
+                style: TextStyle(color: Colors.white70, fontSize: 12),
+              ),
+              const SizedBox(height: 12),
+              Expanded(
+                child: TextField(
+                  controller: controller,
+                  expands: true,
+                  minLines: null,
+                  maxLines: null,
+                  textAlignVertical: TextAlignVertical.top,
+                  style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
+                  decoration: const InputDecoration(
+                    border: OutlineInputBorder(),
+                    hintText:
+                        '[{"id":"ready","name":"Wait for composer","hosts":["chat.deepseek.com"],"trigger":"beforePrompt","actions":[{"type":"waitFor","selector":"textarea","timeoutMs":15000}]}]',
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () {
+              try {
+                final decoded = jsonDecode(controller.text) as List<dynamic>;
+                final parsed = decoded
+                    .map(
+                      (item) =>
+                          BrowserRule.fromJson(item as Map<String, dynamic>),
+                    )
+                    .toList();
+                Navigator.pop(dialogContext, parsed);
+              } catch (error) {
+                ScaffoldMessenger.of(context).showSnackBar(
+                  SnackBar(content: Text('Invalid rules JSON: $error')),
+                );
+              }
+            },
+            child: const Text('Save rules'),
+          ),
+        ],
+      ),
+    );
+    controller.dispose();
+    if (rules == null) return;
+    try {
+      await _ruleStore.save(rules);
+      if (mounted) setState(() => _rules = rules);
+      _showNotice('${rules.length} browser rule(s) saved.');
+    } catch (error) {
+      _showNotice('Could not save rules: $error');
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+    body: !_sessionReady
+        ? const Center(child: CircularProgressIndicator())
+        : SafeArea(
+            child: Column(
+              children: [
+                _buildTabBar(),
+                _buildNavigationBar(),
+                if (_notice != null) _buildNotice(),
+                Expanded(child: _buildWebViews()),
+                _buildPromptWorkspace(),
+              ],
+            ),
+          ),
+  );
+
+  Widget _buildTabBar() => AnimatedBuilder(
+    animation: _tabs,
+    builder: (context, _) => Container(
+      height: 46,
+      padding: const EdgeInsets.symmetric(horizontal: 8),
+      decoration: const BoxDecoration(
+        color: Color(0xFF171A21),
+        border: Border(bottom: BorderSide(color: Color(0xFF292D36))),
+      ),
+      child: Row(
+        children: [
+          Expanded(
+            child: ListView.builder(
+              scrollDirection: Axis.horizontal,
+              itemCount: _tabs.tabs.length,
+              itemBuilder: (context, index) {
+                final tab = _tabs.tabs[index];
+                final selected = tab.id == _tabs.activeTabId;
+                return Padding(
+                  padding: const EdgeInsets.only(right: 4, top: 5, bottom: 5),
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(7),
+                    onTap: () => _tabs.selectTab(tab.id),
+                    child: Container(
+                      width: 190,
+                      padding: const EdgeInsets.only(left: 10, right: 4),
+                      decoration: BoxDecoration(
+                        color: selected
+                            ? const Color(0xFF292E3A)
+                            : Colors.transparent,
+                        borderRadius: BorderRadius.circular(7),
+                        border: Border.all(
+                          color: selected
+                              ? const Color(0xFF3B465D)
+                              : Colors.transparent,
+                        ),
+                      ),
+                      child: Row(
+                        children: [
+                          Icon(
+                            tab.isLoading ? Icons.public : Icons.language,
+                            size: 15,
+                            color: selected
+                                ? const Color(0xFF8FAEFF)
+                                : Colors.white54,
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              tab.displayTitle,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 12,
+                                color: selected ? Colors.white : Colors.white70,
+                              ),
+                            ),
+                          ),
+                          InkWell(
+                            borderRadius: BorderRadius.circular(4),
+                            onTap: () => _tabs.closeTab(tab.id),
+                            child: const Padding(
+                              padding: EdgeInsets.all(4),
+                              child: Icon(
+                                Icons.close,
+                                size: 13,
+                                color: Colors.white60,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                );
+              },
+            ),
+          ),
+          IconButton(
+            onPressed: () => _tabs.openTab(),
+            icon: const Icon(Icons.add, size: 20),
+            tooltip: 'New tab',
+            visualDensity: VisualDensity.compact,
+          ),
+        ],
+      ),
+    ),
+  );
+
+  Widget _buildNavigationBar() => AnimatedBuilder(
+    animation: _tabs,
+    builder: (context, _) {
+      final tab = _tabs.activeTab;
+      return Container(
+        height: 54,
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+        color: const Color(0xFF1C2029),
+        child: Row(
+          children: [
+            IconButton(
+              onPressed: tab?.canGoBack == true ? () => _tabs.goBack() : null,
+              icon: const Icon(Icons.arrow_back, size: 19),
+              tooltip: 'Back',
+              visualDensity: VisualDensity.compact,
+            ),
+            IconButton(
+              onPressed: tab?.canGoForward == true
+                  ? () => _tabs.goForward()
+                  : null,
+              icon: const Icon(Icons.arrow_forward, size: 19),
+              tooltip: 'Forward',
+              visualDensity: VisualDensity.compact,
+            ),
+            IconButton(
+              onPressed: () => _tabs.reload(),
+              icon: const Icon(Icons.refresh, size: 19),
+              tooltip: 'Reload',
+              visualDensity: VisualDensity.compact,
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: TextField(
+                controller: _addressController,
+                onSubmitted: (_) => _navigate(),
+                keyboardType: TextInputType.url,
+                style: const TextStyle(fontSize: 13),
+                decoration: InputDecoration(
+                  isDense: true,
+                  filled: true,
+                  fillColor: const Color(0xFF11141B),
+                  hintText: 'Search or enter website address',
+                  prefixIcon: const Icon(Icons.language, size: 16),
+                  contentPadding: const EdgeInsets.symmetric(vertical: 11),
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(20),
+                    borderSide: BorderSide.none,
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(width: 8),
+            IconButton(
+              onPressed: _editRules,
+              icon: const Icon(Icons.rule, size: 20),
+              tooltip: 'Browser rules',
+            ),
+            const SizedBox(width: 3),
+            Text(
+              '${_rules.length} rules',
+              style: const TextStyle(fontSize: 11, color: Colors.white54),
+            ),
+          ],
+        ),
+      );
+    },
+  );
+
+  Widget _buildNotice() => Material(
+    color: const Color(0xFF353044),
+    child: InkWell(
+      onTap: () => setState(() => _notice = null),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
+        child: Row(
+          children: [
+            const Icon(Icons.info_outline, size: 15, color: Color(0xFFC3B4FF)),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(_notice!, style: const TextStyle(fontSize: 12)),
+            ),
+            const Icon(Icons.close, size: 14, color: Colors.white54),
+          ],
+        ),
+      ),
+    ),
+  );
+
+  Widget _buildWebViews() => AnimatedBuilder(
+    animation: _tabs,
+    builder: (context, _) {
+      final tabs = _tabs.tabs;
+      final activeIndex = tabs.indexWhere((tab) => tab.id == _tabs.activeTabId);
+      if (tabs.isEmpty || activeIndex < 0) return const SizedBox.shrink();
+      return IndexedStack(
+        index: activeIndex,
+        children: tabs.map(_buildWebView).toList(),
+      );
+    },
+  );
+
+  Widget _buildWebView(BrowserTab tab) => Stack(
+    children: [
+      InAppWebView(
+        key: ValueKey(tab.id),
+        windowId: tab.windowId,
+        initialUrlRequest: URLRequest(url: WebUri(tab.url)),
+        initialSettings: InAppWebViewSettings(
+          javaScriptEnabled: true,
+          useShouldOverrideUrlLoading: true,
+          mediaPlaybackRequiresUserGesture: true,
+          supportMultipleWindows: true,
+          javaScriptCanOpenWindowsAutomatically: true,
+          transparentBackground: false,
+        ),
+        onWebViewCreated: (controller) =>
+            _tabs.attachController(tab.id, controller),
+        onCreateWindow: (controller, action) async {
+          try {
+            final url = action.request.url?.toString() ?? 'about:blank';
+            _tabs.openPopupTab(url, windowId: action.windowId);
+            return true;
+          } on FormatException {
+            _showNotice('This site tried to open an unsupported URL scheme.');
+            return false;
+          }
+        },
+        onCloseWindow: (controller) {
+          final popupTabId = _tabs.tabIdForController(controller);
+          if (popupTabId != null) _tabs.closeTab(popupTabId);
+        },
+        onLoadStart: (controller, url) => _tabs.updateTab(
+          tab.id,
+          url: url?.toString(),
+          isLoading: true,
+          progress: 0,
+          clearError: true,
+        ),
+        onProgressChanged: (controller, progress) =>
+            _tabs.updateTab(tab.id, progress: progress),
+        onTitleChanged: (controller, title) =>
+            _tabs.updateTab(tab.id, title: title),
+        onLoadStop: (controller, url) async {
+          final actualUrl = url?.toString() ?? tab.url;
+          _tabs.updateTab(
+            tab.id,
+            url: actualUrl,
+            isLoading: false,
+            progress: 100,
+          );
+          await _tabs.refreshNavigationState(tab.id);
+          await _runRules(tab.id, RuleTrigger.pageLoaded);
+        },
+        onUpdateVisitedHistory: (controller, url, isReload) {
+          if (url != null) {
+            _tabs.updateTab(tab.id, url: url.toString());
+            unawaited(_tabs.refreshNavigationState(tab.id));
+          }
+        },
+        onReceivedError: (controller, request, error) {
+          if (request.isForMainFrame == true) {
+            _tabs.updateTab(tab.id, isLoading: false, error: error.description);
+          }
+        },
+        shouldOverrideUrlLoading: (controller, action) async {
+          final uri = action.request.url;
+          if (uri == null || (uri.scheme != 'https' && uri.scheme != 'http')) {
+            return NavigationActionPolicy.CANCEL;
+          }
+          return NavigationActionPolicy.ALLOW;
+        },
+      ),
+      if (tab.isLoading && tab.progress < 100)
+        Align(
+          alignment: Alignment.topCenter,
+          child: LinearProgressIndicator(
+            value: tab.progress == 0 ? null : tab.progress / 100,
+            minHeight: 2,
+            backgroundColor: Colors.transparent,
+          ),
+        ),
+      if (tab.error != null)
+        Positioned(
+          left: 16,
+          right: 16,
+          bottom: 16,
+          child: Material(
+            color: const Color(0xFF3B2630),
+            borderRadius: BorderRadius.circular(8),
+            child: Padding(
+              padding: const EdgeInsets.all(10),
+              child: Text(
+                'Page error: ${tab.error}',
+                style: const TextStyle(fontSize: 12),
+              ),
+            ),
+          ),
+        ),
+    ],
+  );
+
+  Widget _buildPromptWorkspace() => Container(
+    height: 218,
+    decoration: const BoxDecoration(
+      color: Color(0xFF191D25),
+      border: Border(top: BorderSide(color: Color(0xFF303643))),
+    ),
+    child: Column(
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(14, 7, 14, 3),
+          child: Row(
+            children: [
+              const Icon(
+                Icons.auto_awesome,
+                size: 16,
+                color: Color(0xFF9BB3FF),
+              ),
+              const SizedBox(width: 8),
+              const Text(
+                'Instruction queue',
+                style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+              ),
+              const SizedBox(width: 8),
+              const Text(
+                'Sequential per tab',
+                style: TextStyle(fontSize: 11, color: Colors.white54),
+              ),
+              const Spacer(),
+              AnimatedBuilder(
+                animation: Listenable.merge([_tabs, _queue]),
+                builder: (context, _) {
+                  final tabId = _tabs.activeTabId;
+                  final pendingCount = _queue.tasks
+                      .where(
+                        (task) =>
+                            task.tabId == tabId &&
+                            (task.status == TaskStatus.queued ||
+                                task.status == TaskStatus.running ||
+                                task.status == TaskStatus.interrupted),
+                      )
+                      .length;
+                  return Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        '$pendingCount pending',
+                        style: const TextStyle(
+                          fontSize: 11,
+                          color: Colors.white54,
+                        ),
+                      ),
+                      if (tabId != null && _queue.hasPausedTasksForTab(tabId))
+                        TextButton.icon(
+                          onPressed: () => _queue.resumePending(tabId),
+                          icon: const Icon(Icons.play_arrow, size: 14),
+                          label: const Text('Resume'),
+                          style: TextButton.styleFrom(
+                            visualDensity: VisualDensity.compact,
+                            padding: const EdgeInsets.symmetric(horizontal: 8),
+                            textStyle: const TextStyle(fontSize: 11),
+                          ),
+                        ),
+                    ],
+                  );
+                },
+              ),
+            ],
+          ),
+        ),
+        Expanded(
+          child: AnimatedBuilder(
+            animation: Listenable.merge([_tabs, _queue]),
+            builder: (context, _) {
+              final activeTabId = _tabs.activeTabId;
+              final tasks = _queue.tasks
+                  .where((task) => task.tabId == activeTabId)
+                  .toList()
+                  .reversed
+                  .take(4)
+                  .toList();
+              if (tasks.isEmpty) {
+                return const Center(
+                  child: Text(
+                    'Queue instructions for DeepSeek here. Each one runs after the previous response finishes.',
+                    style: TextStyle(color: Colors.white38, fontSize: 12),
+                    textAlign: TextAlign.center,
+                  ),
+                );
+              }
+              return ListView.builder(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 14,
+                  vertical: 2,
+                ),
+                itemCount: tasks.length,
+                itemBuilder: (context, index) {
+                  final task = tasks[index];
+                  final (icon, color, label) = switch (task.status) {
+                    TaskStatus.queued => (
+                      Icons.schedule,
+                      Colors.white54,
+                      'Queued',
+                    ),
+                    TaskStatus.running => (
+                      Icons.sync,
+                      const Color(0xFF9BB3FF),
+                      'Running',
+                    ),
+                    TaskStatus.completed => (
+                      Icons.check_circle_outline,
+                      const Color(0xFF76C69A),
+                      'Done',
+                    ),
+                    TaskStatus.failed => (
+                      Icons.error_outline,
+                      const Color(0xFFE58A91),
+                      'Failed',
+                    ),
+                    TaskStatus.interrupted => (
+                      Icons.pause_circle_outline,
+                      const Color(0xFFE5B978),
+                      'Paused',
+                    ),
+                  };
+                  return Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 3),
+                    child: Row(
+                      children: [
+                        Icon(icon, color: color, size: 15),
+                        const SizedBox(width: 8),
+                        SizedBox(
+                          width: 56,
+                          child: Text(
+                            label,
+                            style: TextStyle(color: color, fontSize: 11),
+                          ),
+                        ),
+                        Expanded(
+                          child: Text(
+                            task.prompt,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontSize: 11,
+                              color: Colors.white70,
+                            ),
+                          ),
+                        ),
+                        if (task.error != null)
+                          Tooltip(
+                            message: task.error!,
+                            child: const Icon(
+                              Icons.info_outline,
+                              size: 14,
+                              color: Color(0xFFE58A91),
+                            ),
+                          ),
+                        if (task.status == TaskStatus.failed ||
+                            task.status == TaskStatus.interrupted)
+                          IconButton(
+                            onPressed: () => _queue.retry(task.id),
+                            icon: const Icon(Icons.replay, size: 14),
+                            tooltip: 'Retry instruction',
+                            visualDensity: VisualDensity.compact,
+                            constraints: const BoxConstraints.tightFor(
+                              width: 26,
+                              height: 26,
+                            ),
+                          ),
+                      ],
+                    ),
+                  );
+                },
+              );
+            },
+          ),
+        ),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(12, 5, 12, 10),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.end,
+            children: [
+              Expanded(
+                child: TextField(
+                  controller: _promptController,
+                  minLines: 1,
+                  maxLines: 3,
+                  onSubmitted: (_) => _submitPrompt(),
+                  decoration: InputDecoration(
+                    hintText:
+                        'Add an instruction to the active DeepSeek session…',
+                    hintStyle: const TextStyle(
+                      fontSize: 12,
+                      color: Colors.white38,
+                    ),
+                    isDense: true,
+                    filled: true,
+                    fillColor: const Color(0xFF11141B),
+                    contentPadding: const EdgeInsets.symmetric(
+                      horizontal: 13,
+                      vertical: 11,
+                    ),
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(10),
+                      borderSide: BorderSide.none,
+                    ),
+                  ),
+                  style: const TextStyle(fontSize: 13),
+                ),
+              ),
+              const SizedBox(width: 8),
+              FilledButton.icon(
+                onPressed: _submitPrompt,
+                icon: const Icon(Icons.arrow_upward, size: 16),
+                label: const Text('Queue'),
+                style: FilledButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 14,
+                    vertical: 12,
+                  ),
+                  visualDensity: VisualDensity.compact,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ],
+    ),
+  );
+}

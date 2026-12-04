@@ -1,0 +1,119 @@
+import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:vision/automation/prompt_queue.dart';
+import 'package:vision/models/browser_tab.dart';
+import 'package:vision/persistence/browser_session_store.dart';
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  setUp(() {
+    SharedPreferences.setMockInitialValues({});
+  });
+
+  group('BrowserSessionStore', () {
+    test('round-trips tabs, active selection and task history', () async {
+      final store = BrowserSessionStore();
+      final tab = BrowserTab(
+        id: 'tab-3',
+        url: 'https://chat.deepseek.com/chat',
+        title: 'DeepSeek',
+      );
+      final completed =
+          AutomationTask(
+              id: 'tab-3-task-1',
+              tabId: 'tab-3',
+              prompt: 'summarize the paper',
+              createdAt: DateTime.utc(2026, 12, 4),
+            )
+            ..status = TaskStatus.completed
+            ..response = 'The paper proposes a new method.';
+      final queued = AutomationTask(
+        id: 'tab-3-task-2',
+        tabId: 'tab-3',
+        prompt: 'compare it with prior work',
+      );
+
+      await store.save(
+        BrowserSession(
+          tabs: [tab],
+          activeTabId: tab.id,
+          tasks: [completed, queued],
+        ),
+      );
+      final restored = await store.load();
+
+      expect(restored, isNotNull);
+      expect(restored!.tabs.single.url, tab.url);
+      expect(restored.activeTabId, tab.id);
+      expect(restored.tasks, hasLength(2));
+      expect(restored.tasks.first.response, completed.response);
+      expect(restored.tasks.last.status, TaskStatus.queued);
+    });
+
+    test(
+      'strips URL credentials and ignores instructions for closed tabs',
+      () async {
+        final store = BrowserSessionStore();
+        final tab = BrowserTab(
+          id: 'tab-1',
+          url: 'https://user:secret@example.com/private',
+        );
+        final orphanTask = AutomationTask(
+          id: 'tab-2-task-1',
+          tabId: 'tab-2',
+          prompt: 'belongs to a closed tab',
+        );
+
+        await store.save(
+          BrowserSession(tabs: [tab], activeTabId: tab.id, tasks: [orphanTask]),
+        );
+        final restored = await store.load();
+
+        expect(restored!.tabs.single.url, 'https://example.com/private');
+        expect(restored.tasks, isEmpty);
+      },
+    );
+
+    test(
+      'retains at most 50 completed tasks but never trims pending work',
+      () async {
+        final store = BrowserSessionStore();
+        final tab = BrowserTab(id: 'tab-1', url: 'https://example.com');
+        final tasks = List.generate(60, (index) {
+          return AutomationTask(
+            id: 'tab-1-task-${index + 1}',
+            tabId: 'tab-1',
+            prompt: 'completed $index',
+          )..status = TaskStatus.completed;
+        });
+        final pending = List.generate(55, (index) {
+          return AutomationTask(
+            id: 'tab-1-task-${index + 61}',
+            tabId: 'tab-1',
+            prompt: 'pending $index',
+          );
+        });
+
+        await store.save(
+          BrowserSession(
+            tabs: [tab],
+            activeTabId: tab.id,
+            tasks: [...tasks, ...pending],
+          ),
+        );
+        final restored = await store.load();
+
+        expect(restored!.tasks, hasLength(105));
+        expect(
+          restored.tasks.where((task) => task.status == TaskStatus.completed),
+          hasLength(50),
+        );
+        expect(
+          restored.tasks.where((task) => task.status == TaskStatus.queued),
+          hasLength(55),
+        );
+      },
+    );
+  });
+}

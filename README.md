@@ -1,17 +1,86 @@
-# vision
+# Vision
 
-A new Flutter project.
+Vision is a Flutter desktop browser built around a simple idea: each browser tab can have its own rules and serialized instruction queue. The first website adapter targets DeepSeek, so incremental instructions can be sent to one authenticated session without racing each other. When a conversation reaches its context limit, the queue can open a fresh session and carry forward recent task history.
 
-## Getting Started
+## Current foundation
 
-This project is a starting point for a Flutter application.
+- Multi-tab browser workspace with independent native WebView instances.
+- Address bar, navigation history, page progress, and per-tab page state.
+- One WebView API across macOS, Windows, and Linux (Linux uses WPE WebKit).
+- A JavaScript automation API for selector-based clicks, filling, reading text, waiting for elements, and evaluating page scripts.
+- JSON rules scoped to hosts, optional path prefixes, and page-load / before-prompt triggers.
+- FIFO prompt queues per tab; different tabs can execute independently.
+- Initial DeepSeek adapter for waiting on the composer, prompt submission, response-stability detection, context-limit detection, and new-session handoff.
 
-A few resources to get you started if this is your first Flutter project:
+## Requirements
 
-- [Learn Flutter](https://docs.flutter.dev/get-started/learn-flutter)
-- [Write your first Flutter app](https://docs.flutter.dev/get-started/codelab)
-- [Flutter learning resources](https://docs.flutter.dev/reference/learning-resources)
+- Flutter 3.38.6 or newer and Dart 3.8 or newer.
+- macOS: Xcode and supported CocoaPods / Swift Package Manager tooling.
+- Windows: WebView2 Runtime.
+- Linux: WPE WebKit 2.0 development packages required by the WebView Linux implementation.
 
-For help getting started with Flutter development, view the
-[online documentation](https://docs.flutter.dev/), which offers tutorials,
-samples, guidance on mobile development, and a full API reference.
+## Run
+
+```bash
+flutter pub get
+flutter run -d macos
+```
+
+On first use, sign in to DeepSeek in the browser tab. Add instructions in the lower queue panel. Prompts run sequentially for that tab; other tabs have independent queues.
+
+## Browser rules
+
+Open **Browser rules** in the navigation bar to edit the locally persisted JSON rule set. For example:
+
+```json
+[
+  {
+    "id": "deepseek-composer-ready",
+    "name": "Wait for the DeepSeek composer",
+    "hosts": ["chat.deepseek.com"],
+    "trigger": "beforePrompt",
+    "enabled": true,
+    "actions": [
+      { "type": "waitFor", "selector": "textarea", "timeoutMs": 15000 }
+    ]
+  }
+]
+```
+
+Host patterns may be exact names or `*.example.com`. Supported triggers are `pageLoaded` and `beforePrompt`; actions are `click`, `fill`, `waitFor`, and `readText`. Rules are stored locally with SharedPreferences. `readText` results appear in the browser notice area. Rule actions cannot execute arbitrary code.
+
+## Architecture
+
+- `lib/browser/`: browser tabs and native controller lifecycle.
+- `lib/automation/`: selector-based JavaScript bridge, declarative rule engine, serialized task queue, and website adapters.
+- `lib/ui/`: browser workspace and queue UI.
+- `lib/models/`: UI-facing tab state.
+
+The cross-platform WebView dependency is an actively maintained community fork of Flutter InAppWebView whose pub.dev publisher is not verified. It is isolated behind `BrowserTabManager` and `BrowserAutomationService` so it can be replaced or specialized without changing website adapters.
+
+## Current limitations
+
+- DeepSeek's composer, response, and session controls use fallback DOM selectors and accessible labels. DeepSeek can change its DOM; built-in selectors currently use conservative fallbacks, while user rules can add readiness checks and page-specific actions.
+- Context handoff currently carries a bounded history of completed prompts and responses. It is not yet an LLM-generated semantic summary.
+- Browser tabs and instruction history are restored from local application preferences. Restored pending instructions remain paused until the user resumes them; work that was in flight at shutdown is marked interrupted to avoid silently duplicating a submission.
+- Response completion uses assistant DOM text and a stability window. Validate it against live DeepSeek sessions before unattended use.
+
+## Build a macOS installer
+
+Vision can be packaged as a standard macOS installer package, following the same component-package layout used by Leaf Commander. The installer places `Vision.app` in `/Applications`.
+
+Requirements: Flutter 3.47.4 (or compatible), a full Xcode installation, and the `pkgbuild` tool. When multiple Xcode versions are installed, the Makefile selects an `/Applications/Xcode*.app` installation automatically; override `DEVELOPER_DIR` to choose another one.
+
+```bash
+make pkg
+```
+
+The output is `dist/vision_1.0.0_darwin.pkg` (the version is read from `pubspec.yaml`). The app bundle targets macOS 12.0 or newer. Inspect it with `make verify`, or install it with `make install`. To build only the Release app bundle, run `make macos`.
+
+The package is currently unsigned, matching the local-development package workflow used by Commander. It is suitable for local testing but is not a Developer ID–signed or notarized public release.
+
+## Session recovery and local data
+
+Open tabs, their last HTTP(S) URLs, and recent instruction history are saved locally and restored at the next launch. Pending tasks are deliberately not sent automatically after a restart: press **Resume** in the affected tab's queue. A task that was running when the app stopped is marked **Paused**; retrying it is an explicit action because the website may already have received it. Up to 50 recent completed/failed tasks are retained per saved session; completed responses are available for future context handoff.
+
+Session data is stored using the operating system's application-preferences storage through `shared_preferences`; it is local to the current user profile but is not encrypted by Vision. Prompts, responses, and URLs may contain sensitive data, so use an appropriately protected OS account. URL-embedded username/password credentials are removed before a URL is saved.
