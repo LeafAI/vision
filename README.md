@@ -14,7 +14,7 @@ Vision is a Flutter desktop browser built around a simple idea: each browser tab
 
 ## Requirements
 
-- Flutter 3.41.0 or newer and Dart 3.8 or newer.
+- Flutter 3.38.6 or newer and Dart 3.8 or newer.
 - macOS: Xcode and supported CocoaPods / Swift Package Manager tooling.
 - Windows: WebView2 Runtime.
 - Linux: WPE WebKit 2.0 development packages required by the WebView Linux implementation.

@@ -48,6 +48,7 @@ class DeepSeekAdapter implements PromptAdapter {
         editor.dispatchEvent(new InputEvent('input', {bubbles: true, inputType: 'insertText', data: prompt}));
         editor.dispatchEvent(new Event('change', {bubbles: true}));
         const send = [...document.querySelectorAll('button')].find(b => {
+          if (!visible(b)) return false;
           const label = [b.innerText, b.getAttribute('aria-label'), b.title,
             b.getAttribute('data-testid')].filter(Boolean).join(' ').toLowerCase();
           return /send|submit|发送|提交/.test(label) && !b.disabled;
@@ -96,6 +97,8 @@ class DeepSeekAdapter implements PromptAdapter {
       (() => {
         const controls = [...document.querySelectorAll('button, a, [role="button"]')];
         const candidate = controls.find(element => {
+          if (!element.offsetWidth && !element.offsetHeight && !element.getClientRects().length) return false;
+          if (element.disabled) return false;
           const text = [element.innerText, element.getAttribute('aria-label'),
             element.title, element.getAttribute('data-testid')].filter(Boolean).join(' ').toLowerCase();
           return /new chat|new conversation|start new|新对话|开启新对话/.test(text);
