@@ -27,7 +27,11 @@ class DeepSeekAdapter implements PromptAdapter {
       uri.host == 'deepseek.com' || uri.host.endsWith('.deepseek.com');
 
   @override
-  Future<String> runPrompt(String tabId, String prompt) async {
+  Future<String> runPrompt(
+    String tabId,
+    String prompt, {
+    void Function()? onSubmitted,
+  }) async {
     final composerReady = await _automation.waitForSelector(
       tabId,
       _editorSelectors.join(', '),
@@ -79,6 +83,9 @@ class DeepSeekAdapter implements PromptAdapter {
         'DeepSeek prompt submission failed: ${result?['reason'] ?? 'composer not available'}.',
       );
     }
+    // Composer discovery and DOM preparation happen above. Start the timer
+    // only after the website accepted the click/submit action.
+    onSubmitted?.call();
     return _waitForResponse(tabId, before);
   }
 

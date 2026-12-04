@@ -4,7 +4,11 @@ import 'package:flutter/foundation.dart';
 
 abstract interface class PromptAdapter {
   bool supports(Uri uri);
-  Future<String> runPrompt(String tabId, String prompt);
+  Future<String> runPrompt(
+    String tabId,
+    String prompt, {
+    void Function()? onSubmitted,
+  });
   Future<bool> isContextLimitReached(String tabId);
   Future<void> startNewSession(String tabId, {required String handoffNotes});
 }
@@ -141,6 +145,7 @@ class AutomationTask {
     this.deferred = false,
     this.delayBeforeSendSeconds = 0,
     this.submittedAt,
+    this.finishedAt,
   }) : createdAt = createdAt ?? DateTime.now();
 
   final String id;
@@ -153,6 +158,7 @@ class AutomationTask {
   final bool deferred;
   final int delayBeforeSendSeconds;
   DateTime? submittedAt;
+  DateTime? finishedAt;
   int iteration = 0;
   final List<String> iterationResponses = [];
   TaskStatus status = TaskStatus.queued;
@@ -181,6 +187,7 @@ class AutomationTask {
     'deferred': deferred,
     'delayBeforeSendSeconds': delayBeforeSendSeconds,
     'submittedAt': submittedAt?.toIso8601String(),
+    'finishedAt': finishedAt?.toIso8601String(),
   };
 
   factory AutomationTask.fromJson(Map<String, dynamic> json) {
@@ -219,6 +226,7 @@ class AutomationTask {
         0,
       ),
       submittedAt: DateTime.tryParse(json['submittedAt'] as String? ?? ''),
+      finishedAt: DateTime.tryParse(json['finishedAt'] as String? ?? ''),
     );
     final status = TaskStatus.values.where((value) => value.name == statusName);
     task.status = status.isEmpty ? TaskStatus.queued : status.first;
@@ -274,7 +282,7 @@ class PromptQueue extends ChangeNotifier {
   final Set<String> _scheduledTaskIds = {};
   final Set<String> _scheduledLoopIds = {};
   final Map<String, int> _loopCounters = {};
-  final Map<String, DateTime> _lastTaskSubmittedAt = {};
+  final Map<String, DateTime> _lastTaskFinishedAt = {};
   bool _disposed = false;
 
   @override
@@ -323,12 +331,10 @@ class PromptQueue extends ChangeNotifier {
         task.stopRequested = false;
       }
       _tasks.add(task);
-      final submittedAt = task.submittedAt;
-      if (submittedAt != null &&
-          submittedAt.isAfter(
-            _lastTaskSubmittedAt[task.tabId] ?? DateTime(0),
-          )) {
-        _lastTaskSubmittedAt[task.tabId] = submittedAt;
+      final finishedAt = task.finishedAt ?? task.submittedAt;
+      if (finishedAt != null &&
+          finishedAt.isAfter(_lastTaskFinishedAt[task.tabId] ?? DateTime(0))) {
+        _lastTaskFinishedAt[task.tabId] = finishedAt;
       }
       final taskId = RegExp(
         '^${RegExp.escape(task.tabId)}-task-([0-9]+)\$',
@@ -839,9 +845,10 @@ class PromptQueue extends ChangeNotifier {
           final isLastMessage =
               round == run.maxRounds && index == run.taskIds.length - 1;
           run.delayPending = !isLastMessage && run.intervalSeconds > 0;
-          run.nextMessageNotBefore =
-              run.delayPending && task.submittedAt != null
-              ? task.submittedAt!.add(Duration(seconds: run.intervalSeconds))
+          run.nextMessageNotBefore = run.delayPending && task.finishedAt != null
+              ? task.finishedAt!.add(Duration(seconds: run.intervalSeconds))
+              : run.delayPending
+              ? DateTime.now().add(Duration(seconds: run.intervalSeconds))
               : null;
           _notify();
           if (run.stopRequested) {
@@ -931,9 +938,9 @@ class PromptQueue extends ChangeNotifier {
     if (!_scheduledTaskIds.add(task.id)) return;
     final previous = _tails[task.tabId] ?? Future<void>.value();
     final run = previous.then((_) async {
-      final lastSubmittedAt = _lastTaskSubmittedAt[task.tabId];
-      if (lastSubmittedAt != null && task.delayBeforeSendSeconds > 0) {
-        final deadline = lastSubmittedAt.add(
+      final lastFinishedAt = _lastTaskFinishedAt[task.tabId];
+      if (lastFinishedAt != null && task.delayBeforeSendSeconds > 0) {
+        final deadline = lastFinishedAt.add(
           Duration(seconds: task.delayBeforeSendSeconds),
         );
         final shouldSend = await _waitBeforeStandaloneTask(task, deadline);
@@ -941,7 +948,7 @@ class PromptQueue extends ChangeNotifier {
       }
       await _execute(task);
       if (task.submittedAt != null) {
-        _lastTaskSubmittedAt[task.tabId] = task.submittedAt!;
+        _lastTaskFinishedAt[task.tabId] = task.finishedAt ?? DateTime.now();
       }
     });
     late final Future<void> tracked;
@@ -976,6 +983,7 @@ class PromptQueue extends ChangeNotifier {
     if (task.stopRequested || task.status == TaskStatus.stopped) return;
     task.submissionStarted = false;
     task.submittedAt = null;
+    task.finishedAt = null;
     task.status = TaskStatus.running;
     _notify();
     try {
@@ -1021,11 +1029,13 @@ class PromptQueue extends ChangeNotifier {
           if (task.mode == TaskMode.loop) {
             await _executeLoopIteration(adapter, task);
           } else {
-            task.submissionStarted = true;
-            task.submittedAt = DateTime.now();
             task.response = await adapter.runPrompt(
               task.tabId,
               promptOverride ?? task.prompt,
+              onSubmitted: () {
+                task.submissionStarted = true;
+                task.submittedAt = DateTime.now();
+              },
             );
             if (task.stopRequested) {
               _markStopped(task);
@@ -1057,6 +1067,11 @@ class PromptQueue extends ChangeNotifier {
         task.status = TaskStatus.failed;
       }
     } finally {
+      if (task.submittedAt != null &&
+          task.status != TaskStatus.queued &&
+          task.status != TaskStatus.running) {
+        task.finishedAt = DateTime.now();
+      }
       _notify();
     }
   }
@@ -1073,11 +1088,16 @@ class PromptQueue extends ChangeNotifier {
       task.iteration++;
       task.attempts++;
       final prompt = _buildLoopPrompt(task);
-      task.submissionStarted = true;
-      task.submittedAt = DateTime.now();
       late final String response;
       try {
-        response = await adapter.runPrompt(task.tabId, prompt);
+        response = await adapter.runPrompt(
+          task.tabId,
+          prompt,
+          onSubmitted: () {
+            task.submissionStarted = true;
+            task.submittedAt = DateTime.now();
+          },
+        );
       } on ContextLimitReachedException {
         if (task.stopRequested) {
           _markStopped(task);
@@ -1092,9 +1112,14 @@ class PromptQueue extends ChangeNotifier {
           return;
         }
         try {
-          task.submissionStarted = true;
-          task.submittedAt = DateTime.now();
-          response = await adapter.runPrompt(task.tabId, prompt);
+          response = await adapter.runPrompt(
+            task.tabId,
+            prompt,
+            onSubmitted: () {
+              task.submissionStarted = true;
+              task.submittedAt = DateTime.now();
+            },
+          );
         } on ContextLimitReachedException {
           task.iteration--;
           rethrow;

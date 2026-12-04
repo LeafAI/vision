@@ -244,7 +244,7 @@ class _BrowserShellState extends State<BrowserShell> {
         intervalSeconds: intervalSeconds,
       );
       _showNotice(
-        'Started ${run.taskIds.length} queued instruction(s) for ${run.maxRounds} round(s), with a ${run.intervalSeconds}s interval.',
+        'Started ${run.taskIds.length} queued instruction(s) for ${run.maxRounds} round(s), with a ${run.intervalSeconds}s pause after each reply.',
       );
     } catch (error) {
       _showNotice('Could not start queue loop: $error');
@@ -766,7 +766,7 @@ class _BrowserShellState extends State<BrowserShell> {
               const SizedBox(width: 8),
               const Tooltip(
                 message:
-                    'Wait this many seconds between queued messages in either mode.',
+                    'Wait this many seconds after the previous DeepSeek reply before sending the next queued message.',
                 child: Text(
                   'Delay (s)',
                   style: TextStyle(fontSize: 11, color: Colors.white70),
@@ -825,12 +825,22 @@ class _BrowserShellState extends State<BrowserShell> {
                           run?.status == QueueLoopStatus.queued) ...[
                         const SizedBox(width: 8),
                         Text(
-                          'Round ${run!.completedRounds + 1}/${run.maxRounds} · ${run.intervalSeconds}s gap',
+                          'Round ${run!.completedRounds + 1}/${run.maxRounds} · ${run.intervalSeconds}s pause',
                           style: const TextStyle(
                             fontSize: 11,
                             color: Color(0xFF9BB3FF),
                           ),
                         ),
+                        if (run.delayPending) ...[
+                          const SizedBox(width: 8),
+                          Text(
+                            'Waiting ${run.intervalSeconds}s after reply',
+                            style: const TextStyle(
+                              fontSize: 11,
+                              color: Color(0xFFE5B978),
+                            ),
+                          ),
+                        ],
                         if (run.stopRequested) ...[
                           const SizedBox(width: 8),
                           const Text(

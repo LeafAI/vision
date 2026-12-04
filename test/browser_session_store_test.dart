@@ -27,7 +27,9 @@ void main() {
               createdAt: DateTime.utc(2026, 12, 4),
             )
             ..status = TaskStatus.completed
-            ..response = 'The paper proposes a new method.';
+            ..response = 'The paper proposes a new method.'
+            ..submittedAt = DateTime.utc(2026, 12, 4, 9, 59)
+            ..finishedAt = DateTime.utc(2026, 12, 4, 10);
       final queued = AutomationTask(
         id: 'tab-3-task-2',
         tabId: 'tab-3',
@@ -50,6 +52,7 @@ void main() {
       expect(restored.activeTabId, tab.id);
       expect(restored.tasks, hasLength(2));
       expect(restored.tasks.first.response, completed.response);
+      expect(restored.tasks.first.finishedAt, completed.finishedAt);
       expect(restored.tasks.last.status, TaskStatus.queued);
       expect(restored.tasks.last.delayBeforeSendSeconds, 4);
       expect(restored.tasks.last.submittedAt, DateTime.utc(2026, 12, 4, 10));

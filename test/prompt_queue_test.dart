@@ -14,15 +14,24 @@ class FakeAdapter implements PromptAdapter {
   final List<String> scriptedResponses = [];
   Completer<void>? gate;
   Duration responseDelay = Duration.zero;
+  Duration preparationDelay = Duration.zero;
   @override
   bool supports(Uri uri) => uri.host == 'chat.deepseek.com';
   @override
-  Future<String> runPrompt(String tabId, String prompt) async {
+  Future<String> runPrompt(
+    String tabId,
+    String prompt, {
+    void Function()? onSubmitted,
+  }) async {
     active++;
     if (active > maxActive) maxActive = active;
-    received.add(prompt);
-    receivedAt.add(DateTime.now());
     try {
+      if (preparationDelay > Duration.zero) {
+        await Future<void>.delayed(preparationDelay);
+      }
+      onSubmitted?.call();
+      received.add(prompt);
+      receivedAt.add(DateTime.now());
       await gate?.future;
       if (responseDelay > Duration.zero) {
         await Future<void>.delayed(responseDelay);
@@ -85,6 +94,7 @@ void main() {
     });
 
     test('applies the configured interval to one-shot FIFO messages', () async {
+      adapter.responseDelay = const Duration(milliseconds: 300);
       final first = queue.enqueue('tab-1', 'First one-shot');
       final second = queue.enqueue(
         'tab-1',
@@ -98,7 +108,7 @@ void main() {
       expect(second.delayBeforeSendSeconds, 1);
       expect(
         adapter.receivedAt[1].difference(adapter.receivedAt[0]),
-        greaterThanOrEqualTo(const Duration(milliseconds: 900)),
+        greaterThanOrEqualTo(const Duration(milliseconds: 1250)),
       );
       expect(
         AutomationTask.fromJson(second.toJson()).delayBeforeSendSeconds,
@@ -127,6 +137,21 @@ void main() {
         );
       },
     );
+
+    test('records submission time after browser-adapter preparation', () async {
+      adapter.preparationDelay = const Duration(milliseconds: 350);
+      final task = queue.enqueue('tab-1', 'Measure the actual send');
+      await queue.waitForIdle('tab-1');
+
+      expect(task.submittedAt, isNotNull);
+      expect(adapter.receivedAt, hasLength(1));
+      expect(
+        task.submittedAt!.difference(adapter.receivedAt.single).abs(),
+        lessThan(const Duration(milliseconds: 100)),
+      );
+      expect(task.finishedAt, isNotNull);
+      expect(task.finishedAt!.isAfter(task.submittedAt!), isTrue);
+    });
 
     test(
       'rolls over a full context before retrying the current task',
@@ -234,7 +259,7 @@ void main() {
     );
 
     test(
-      'uses a send-to-send interval even when responses take time',
+      'waits the full configured interval after the previous response',
       () async {
         adapter.responseDelay = const Duration(seconds: 1);
         queue.enqueueDeferred('tab-1', 'First message');
@@ -250,9 +275,9 @@ void main() {
         final sendGap = adapter.receivedAt[1].difference(adapter.receivedAt[0]);
         expect(
           sendGap,
-          greaterThanOrEqualTo(const Duration(milliseconds: 1900)),
+          greaterThanOrEqualTo(const Duration(milliseconds: 2900)),
         );
-        expect(sendGap, lessThan(const Duration(milliseconds: 2900)));
+        expect(sendGap, lessThan(const Duration(milliseconds: 3900)));
       },
     );
 
