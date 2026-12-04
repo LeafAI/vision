@@ -9,7 +9,9 @@ abstract interface class PromptAdapter {
   Future<void> startNewSession(String tabId, {required String handoffNotes});
 }
 
-enum TaskStatus { queued, running, completed, failed, interrupted }
+enum TaskStatus { queued, running, completed, failed, interrupted, review }
+
+enum TaskMode { single, loop }
 
 class AutomationTask {
   AutomationTask({
@@ -17,12 +19,20 @@ class AutomationTask {
     required this.tabId,
     required this.prompt,
     DateTime? createdAt,
+    this.mode = TaskMode.single,
+    this.acceptanceCriteria = '',
+    this.maxIterations = 5,
   }) : createdAt = createdAt ?? DateTime.now();
 
   final String id;
   final String tabId;
   final String prompt;
   final DateTime createdAt;
+  final TaskMode mode;
+  final String acceptanceCriteria;
+  final int maxIterations;
+  int iteration = 0;
+  final List<String> iterationResponses = [];
   TaskStatus status = TaskStatus.queued;
   String? response;
   String? error;
@@ -37,6 +47,11 @@ class AutomationTask {
     'response': response,
     'error': error,
     'attempts': attempts,
+    'mode': mode.name,
+    'acceptanceCriteria': acceptanceCriteria,
+    'maxIterations': maxIterations,
+    'iteration': iteration,
+    'iterationResponses': iterationResponses,
   };
 
   factory AutomationTask.fromJson(Map<String, dynamic> json) {
@@ -60,12 +75,31 @@ class AutomationTask {
       tabId: tabId,
       prompt: prompt,
       createdAt: createdAt,
+      mode: TaskMode.values.firstWhere(
+        (value) => value.name == json['mode'],
+        orElse: () => TaskMode.single,
+      ),
+      acceptanceCriteria: json['acceptanceCriteria'] as String? ?? '',
+      maxIterations: ((json['maxIterations'] as num?)?.toInt() ?? 5).clamp(
+        1,
+        20,
+      ),
     );
     final status = TaskStatus.values.where((value) => value.name == statusName);
     task.status = status.isEmpty ? TaskStatus.queued : status.first;
     task.response = json['response'] as String?;
     task.error = json['error'] as String?;
     task.attempts = (json['attempts'] as num?)?.toInt() ?? 0;
+    task.iteration = ((json['iteration'] as num?)?.toInt() ?? 0).clamp(
+      0,
+      task.maxIterations,
+    );
+    final savedResponses = json['iterationResponses'];
+    if (savedResponses is List) {
+      task.iterationResponses.addAll(
+        savedResponses.whereType<String>().take(20),
+      );
+    }
 
     // Older macOS builds could submit the prompt, then fail while converting
     // WKWebView's JavaScript Number (bridged as double) to int. Preserve these
@@ -178,12 +212,17 @@ class PromptQueue extends ChangeNotifier {
     }
     if (task == null ||
         (task.status != TaskStatus.failed &&
-            task.status != TaskStatus.interrupted)) {
+            task.status != TaskStatus.interrupted &&
+            task.status != TaskStatus.review)) {
       return false;
     }
     task.status = TaskStatus.queued;
     task.error = null;
     task.response = null;
+    if (task.mode == TaskMode.loop && task.iteration >= task.maxIterations) {
+      task.iteration = 0;
+      task.iterationResponses.clear();
+    }
     _schedule(task);
     _notify();
     return true;
@@ -207,18 +246,57 @@ class PromptQueue extends ChangeNotifier {
     return task;
   }
 
+  /// Enqueues a bounded plan/act/review loop. Each iteration is a separate
+  /// DeepSeek turn; the model must emit the completion marker only when the
+  /// supplied acceptance criteria are satisfied.
+  AutomationTask enqueueLoop(
+    String tabId,
+    String goal, {
+    required String acceptanceCriteria,
+    int maxIterations = 5,
+  }) {
+    final trimmedGoal = goal.trim();
+    final trimmedCriteria = acceptanceCriteria.trim();
+    if (trimmedGoal.isEmpty) {
+      throw ArgumentError.value(goal, 'goal', 'Cannot be empty');
+    }
+    if (trimmedCriteria.isEmpty) {
+      throw ArgumentError.value(
+        acceptanceCriteria,
+        'acceptanceCriteria',
+        'Cannot be empty',
+      );
+    }
+    if (maxIterations < 1 || maxIterations > 20) {
+      throw RangeError.range(maxIterations, 1, 20, 'maxIterations');
+    }
+    final counter = (_taskCounters[tabId] ?? 0) + 1;
+    _taskCounters[tabId] = counter;
+    final task = AutomationTask(
+      id: '$tabId-task-$counter',
+      tabId: tabId,
+      prompt: trimmedGoal,
+      mode: TaskMode.loop,
+      acceptanceCriteria: trimmedCriteria,
+      maxIterations: maxIterations,
+    );
+    _tasks.add(task);
+    _notify();
+    _schedule(task);
+    return task;
+  }
+
   void _schedule(AutomationTask task) {
     if (!_scheduledTaskIds.add(task.id)) return;
     final previous = _tails[task.tabId] ?? Future<void>.value();
     final run = previous.then((_) => _execute(task));
-    _tails[task.tabId] = run;
-    unawaited(
-      run.then((_) {
-        _scheduledTaskIds.remove(task.id);
-        if (identical(_tails[task.tabId], run)) _tails.remove(task.tabId);
-        _notify();
-      }),
-    );
+    late final Future<void> tracked;
+    tracked = run.whenComplete(() {
+      _scheduledTaskIds.remove(task.id);
+      if (identical(_tails[task.tabId], tracked)) _tails.remove(task.tabId);
+      _notify();
+    });
+    _tails[task.tabId] = tracked;
   }
 
   Future<void> waitForIdle(String tabId) async {
@@ -253,8 +331,12 @@ class PromptQueue extends ChangeNotifier {
           );
         }
         try {
-          task.response = await adapter.runPrompt(task.tabId, task.prompt);
-          task.status = TaskStatus.completed;
+          if (task.mode == TaskMode.loop) {
+            await _executeLoopIteration(adapter, task);
+          } else {
+            task.response = await adapter.runPrompt(task.tabId, task.prompt);
+            task.status = TaskStatus.completed;
+          }
           _notify();
           return;
         } on ContextLimitReachedException {
@@ -274,6 +356,66 @@ class PromptQueue extends ChangeNotifier {
     } finally {
       _notify();
     }
+  }
+
+  Future<void> _executeLoopIteration(
+    PromptAdapter adapter,
+    AutomationTask task,
+  ) async {
+    while (task.iteration < task.maxIterations) {
+      task.iteration++;
+      task.attempts++;
+      final prompt = _buildLoopPrompt(task);
+      late final String response;
+      try {
+        response = await adapter.runPrompt(task.tabId, prompt);
+      } on ContextLimitReachedException {
+        await adapter.startNewSession(
+          task.tabId,
+          handoffNotes: _buildHandoffNotes(task.tabId),
+        );
+        try {
+          response = await adapter.runPrompt(task.tabId, prompt);
+        } on ContextLimitReachedException {
+          task.iteration--;
+          rethrow;
+        }
+      }
+      task.iterationResponses.add(response);
+      task.response = response;
+      if (response.trimRight().endsWith('[[VISION_LOOP_DONE]]')) {
+        task.response = response.replaceAll('[[VISION_LOOP_DONE]]', '').trim();
+        task.status = TaskStatus.completed;
+        return;
+      }
+      if (task.iteration == task.maxIterations) {
+        task.status = TaskStatus.review;
+        task.error =
+            'Maximum iterations reached without the completion marker. Review the latest response and acceptance criteria.';
+        return;
+      }
+    }
+  }
+
+  String _buildLoopPrompt(AutomationTask task) {
+    final previous = task.iterationResponses.isEmpty
+        ? ''
+        : '\n\nPrevious iteration response:\n${task.iterationResponses.last}';
+    if (task.iteration == 1) {
+      return 'You are running an iterative work loop in Vision.\n'
+          'Goal: ${task.prompt}\n'
+          'Acceptance criteria:\n${task.acceptanceCriteria}\n\n'
+          'Iteration 1/${task.maxIterations}: make concrete progress, then check each acceptance criterion. '
+          'If and only if every criterion is satisfied, append the exact marker [[VISION_LOOP_DONE]] to your final response. '
+          'Otherwise report what remains and what you will do in the next iteration.';
+    }
+    return 'Continue the iterative work loop.\n'
+        'Goal: ${task.prompt}\n'
+        'Acceptance criteria:\n${task.acceptanceCriteria}\n'
+        'Iteration ${task.iteration}/${task.maxIterations}. '
+        'Review the previous result, address remaining gaps, and verify the criteria again. '
+        'Append [[VISION_LOOP_DONE]] only when every criterion is satisfied; otherwise explain remaining work. '
+        '$previous';
   }
 
   String _buildHandoffNotes(String tabId) {

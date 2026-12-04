@@ -28,9 +28,12 @@ class _BrowserShellState extends State<BrowserShell> {
   late final BrowserSessionStore _sessionStore;
   final TextEditingController _addressController = TextEditingController();
   final TextEditingController _promptController = TextEditingController();
+  final TextEditingController _criteriaController = TextEditingController();
   Timer? _sessionSaveTimer;
   Future<void> _sessionSaveTail = Future<void>.value();
   bool _sessionReady = false;
+  bool _loopMode = false;
+  int _loopMaxIterations = 5;
   List<BrowserRule> _rules = [];
   String? _notice;
   String? _lastSyncedTabId;
@@ -145,6 +148,7 @@ class _BrowserShellState extends State<BrowserShell> {
     _queue.dispose();
     _addressController.dispose();
     _promptController.dispose();
+    _criteriaController.dispose();
     super.dispose();
   }
 
@@ -176,7 +180,16 @@ class _BrowserShellState extends State<BrowserShell> {
       return;
     }
     try {
-      _queue.enqueue(tab.id, prompt);
+      if (_loopMode) {
+        _queue.enqueueLoop(
+          tab.id,
+          prompt,
+          acceptanceCriteria: _criteriaController.text,
+          maxIterations: _loopMaxIterations,
+        );
+      } else {
+        _queue.enqueue(tab.id, prompt);
+      }
       _promptController.clear();
       FocusScope.of(context).unfocus();
     } catch (error) {
@@ -590,7 +603,7 @@ class _BrowserShellState extends State<BrowserShell> {
   );
 
   Widget _buildPromptWorkspace() => Container(
-    height: 218,
+    height: _loopMode ? 274 : 218,
     decoration: const BoxDecoration(
       color: Color(0xFF191D25),
       border: Border(top: BorderSide(color: Color(0xFF303643))),
@@ -616,6 +629,40 @@ class _BrowserShellState extends State<BrowserShell> {
                 'Sequential per tab',
                 style: TextStyle(fontSize: 11, color: Colors.white54),
               ),
+              const SizedBox(width: 10),
+              const Text(
+                'Loop',
+                style: TextStyle(fontSize: 11, color: Colors.white70),
+              ),
+              Transform.scale(
+                scale: 0.75,
+                child: Switch(
+                  value: _loopMode,
+                  onChanged: (value) => setState(() => _loopMode = value),
+                  materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
+              ),
+              if (_loopMode)
+                DropdownButton<int>(
+                  value: _loopMaxIterations,
+                  isDense: true,
+                  underline: const SizedBox.shrink(),
+                  style: const TextStyle(fontSize: 11, color: Colors.white70),
+                  dropdownColor: const Color(0xFF252A35),
+                  items: [3, 5, 10]
+                      .map(
+                        (count) => DropdownMenuItem(
+                          value: count,
+                          child: Text('$count rounds'),
+                        ),
+                      )
+                      .toList(),
+                  onChanged: (value) {
+                    if (value != null) {
+                      setState(() => _loopMaxIterations = value);
+                    }
+                  },
+                ),
               const Spacer(),
               AnimatedBuilder(
                 animation: Listenable.merge([_tabs, _queue]),
@@ -712,6 +759,11 @@ class _BrowserShellState extends State<BrowserShell> {
                       const Color(0xFFE5B978),
                       'Paused',
                     ),
+                    TaskStatus.review => (
+                      Icons.fact_check_outlined,
+                      const Color(0xFFE5B978),
+                      'Review',
+                    ),
                   };
                   return Padding(
                     padding: const EdgeInsets.symmetric(vertical: 3),
@@ -746,8 +798,17 @@ class _BrowserShellState extends State<BrowserShell> {
                               color: Color(0xFFE58A91),
                             ),
                           ),
+                        if (task.mode == TaskMode.loop)
+                          Text(
+                            '${task.iteration}/${task.maxIterations}',
+                            style: const TextStyle(
+                              fontSize: 10,
+                              color: Colors.white54,
+                            ),
+                          ),
                         if (task.status == TaskStatus.failed ||
-                            task.status == TaskStatus.interrupted)
+                            task.status == TaskStatus.interrupted ||
+                            task.status == TaskStatus.review)
                           IconButton(
                             onPressed: () => _queue.retry(task.id),
                             icon: const Icon(Icons.replay, size: 14),
@@ -766,6 +827,28 @@ class _BrowserShellState extends State<BrowserShell> {
             },
           ),
         ),
+        if (_loopMode)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(12, 2, 12, 4),
+            child: TextField(
+              controller: _criteriaController,
+              minLines: 1,
+              maxLines: 2,
+              decoration: const InputDecoration(
+                hintText: 'Acceptance criteria (required for loop mode)…',
+                hintStyle: TextStyle(fontSize: 11, color: Colors.white38),
+                isDense: true,
+                filled: true,
+                fillColor: Color(0xFF11141B),
+                contentPadding: EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 8,
+                ),
+                border: OutlineInputBorder(borderSide: BorderSide.none),
+              ),
+              style: const TextStyle(fontSize: 12),
+            ),
+          ),
         Padding(
           padding: const EdgeInsets.fromLTRB(12, 5, 12, 10),
           child: Row(
@@ -778,8 +861,9 @@ class _BrowserShellState extends State<BrowserShell> {
                   maxLines: 3,
                   onSubmitted: (_) => _submitPrompt(),
                   decoration: InputDecoration(
-                    hintText:
-                        'Add an instruction to the active DeepSeek session…',
+                    hintText: _loopMode
+                        ? 'Describe the goal for the iterative loop…'
+                        : 'Add an instruction to the active DeepSeek session…',
                     hintStyle: const TextStyle(
                       fontSize: 12,
                       color: Colors.white38,
@@ -803,7 +887,7 @@ class _BrowserShellState extends State<BrowserShell> {
               FilledButton.icon(
                 onPressed: _submitPrompt,
                 icon: const Icon(Icons.arrow_upward, size: 16),
-                label: const Text('Queue'),
+                label: Text(_loopMode ? 'Start loop' : 'Queue'),
                 style: FilledButton.styleFrom(
                   padding: const EdgeInsets.symmetric(
                     horizontal: 14,

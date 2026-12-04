@@ -51,6 +51,36 @@ void main() {
       expect(restored.tasks.last.status, TaskStatus.queued);
     });
 
+    test('persists loop task settings and iteration history', () async {
+      final store = BrowserSessionStore();
+      final tab = BrowserTab(id: 'tab-1', url: 'https://chat.deepseek.com/');
+      final task =
+          AutomationTask(
+              id: 'tab-1-task-1',
+              tabId: 'tab-1',
+              prompt: 'Improve the codebase',
+              mode: TaskMode.loop,
+              acceptanceCriteria: 'All tests pass',
+              maxIterations: 4,
+            )
+            ..iteration = 2
+            ..iterationResponses.addAll(['First pass', 'Second pass'])
+            ..status = TaskStatus.review;
+
+      await store.save(
+        BrowserSession(tabs: [tab], activeTabId: tab.id, tasks: [task]),
+      );
+      final restored = await store.load();
+      final saved = restored!.tasks.single;
+
+      expect(saved.mode, TaskMode.loop);
+      expect(saved.acceptanceCriteria, 'All tests pass');
+      expect(saved.maxIterations, 4);
+      expect(saved.iteration, 2);
+      expect(saved.iterationResponses, ['First pass', 'Second pass']);
+      expect(saved.status, TaskStatus.review);
+    });
+
     test(
       'strips URL credentials and ignores instructions for closed tabs',
       () async {

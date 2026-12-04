@@ -10,6 +10,7 @@ class FakeAdapter implements PromptAdapter {
   int rollovers = 0;
   int failWithContext = 0;
   final List<String> received = [];
+  final List<String> scriptedResponses = [];
   Completer<void>? gate;
   @override
   bool supports(Uri uri) => uri.host == 'chat.deepseek.com';
@@ -28,7 +29,8 @@ class FakeAdapter implements PromptAdapter {
         contextFull = false;
         throw const ContextLimitReachedException();
       }
-      return 'response to $prompt';
+      if (scriptedResponses.isNotEmpty) return scriptedResponses.removeAt(0);
+      return 'generic response';
     } finally {
       active--;
     }
@@ -84,7 +86,7 @@ void main() {
         await queue.waitForIdle('tab-1');
         expect(adapter.rollovers, 1);
         expect(task.status, TaskStatus.completed);
-        expect(task.response, 'response to continue work');
+        expect(task.response, 'generic response');
         expect(task.attempts, 1);
       },
     );
@@ -101,6 +103,88 @@ void main() {
         expect(task.attempts, 2);
       },
     );
+
+    test('runs a loop until the acceptance marker is returned', () async {
+      adapter.scriptedResponses.addAll([
+        'First pass: inspect the problem and identify gaps.',
+        'Second pass: address the gaps and verify. [[VISION_LOOP_DONE]]',
+      ]);
+      final task = queue.enqueueLoop(
+        'tab-1',
+        'Implement feature X',
+        acceptanceCriteria: '- Tests pass\n- Docs updated',
+        maxIterations: 4,
+      );
+
+      await queue.waitForIdle('tab-1');
+
+      expect(task.status, TaskStatus.completed);
+      expect(task.iteration, 2);
+      expect(task.iterationResponses, hasLength(2));
+      expect(task.response, contains('Second pass'));
+      expect(task.response, isNot(contains('[[VISION_LOOP_DONE]]')));
+      expect(adapter.received, hasLength(2));
+      expect(adapter.received.first, contains('Acceptance criteria'));
+      expect(adapter.received.last, contains('Previous iteration response'));
+      expect(adapter.received.last, contains('First pass'));
+    });
+
+    test('rolls over context and retries the same loop iteration', () async {
+      adapter.failWithContext = 1;
+      adapter.scriptedResponses.add(
+        'Completed after rollover [[VISION_LOOP_DONE]]',
+      );
+      final task = queue.enqueueLoop(
+        'tab-1',
+        'Continue the task',
+        acceptanceCriteria: 'The task is complete',
+        maxIterations: 3,
+      );
+
+      await queue.waitForIdle('tab-1');
+
+      expect(adapter.rollovers, 1);
+      expect(adapter.received, hasLength(2));
+      expect(task.status, TaskStatus.completed);
+      expect(task.iteration, 1);
+    });
+
+    test('moves an unfinished loop to review at its iteration limit', () async {
+      adapter.scriptedResponses.addAll(['Still working', 'More work remains']);
+      final task = queue.enqueueLoop(
+        'tab-1',
+        'Improve the project',
+        acceptanceCriteria: 'All tests pass',
+        maxIterations: 2,
+      );
+
+      await queue.waitForIdle('tab-1');
+
+      expect(task.status, TaskStatus.review);
+      expect(task.iteration, 2);
+      expect(task.error, contains('Maximum iterations'));
+      expect(adapter.received, hasLength(2));
+      expect(queue.retry(task.id), isTrue);
+      await queue.waitForIdle('tab-1');
+      expect(task.status, TaskStatus.review);
+      expect(task.iteration, 2);
+    });
+
+    test('rejects loops without criteria or outside iteration bounds', () {
+      expect(
+        () => queue.enqueueLoop('tab-1', 'goal', acceptanceCriteria: '  '),
+        throwsArgumentError,
+      );
+      expect(
+        () => queue.enqueueLoop(
+          'tab-1',
+          'goal',
+          acceptanceCriteria: 'done',
+          maxIterations: 21,
+        ),
+        throwsRangeError,
+      );
+    });
 
     test('allows independent tabs to execute concurrently', () async {
       final gate = Completer<void>();
