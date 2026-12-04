@@ -13,6 +13,7 @@ class FakeAdapter implements PromptAdapter {
   final List<DateTime> receivedAt = [];
   final List<String> scriptedResponses = [];
   Completer<void>? gate;
+  Duration responseDelay = Duration.zero;
   @override
   bool supports(Uri uri) => uri.host == 'chat.deepseek.com';
   @override
@@ -23,6 +24,9 @@ class FakeAdapter implements PromptAdapter {
     receivedAt.add(DateTime.now());
     try {
       await gate?.future;
+      if (responseDelay > Duration.zero) {
+        await Future<void>.delayed(responseDelay);
+      }
       if (failWithContext > 0) {
         failWithContext--;
         throw const ContextLimitReachedException();
@@ -101,6 +105,28 @@ void main() {
         1,
       );
     });
+
+    test(
+      'keeps one-shot message spacing when the prior task already finished',
+      () async {
+        final first = queue.enqueue('tab-1', 'First completed message');
+        await queue.waitForIdle('tab-1');
+        await Future<void>.delayed(const Duration(milliseconds: 300));
+        final second = queue.enqueue(
+          'tab-1',
+          'Second message entered later',
+          intervalSeconds: 1,
+        );
+        await queue.waitForIdle('tab-1');
+
+        expect(first.submittedAt, isNotNull);
+        expect(second.submittedAt, isNotNull);
+        expect(
+          second.submittedAt!.difference(first.submittedAt!),
+          greaterThanOrEqualTo(const Duration(milliseconds: 950)),
+        );
+      },
+    );
 
     test(
       'rolls over a full context before retrying the current task',
@@ -204,6 +230,29 @@ void main() {
           adapter.receivedAt[1].difference(adapter.receivedAt[0]),
           greaterThanOrEqualTo(const Duration(milliseconds: 900)),
         );
+      },
+    );
+
+    test(
+      'uses a send-to-send interval even when responses take time',
+      () async {
+        adapter.responseDelay = const Duration(seconds: 1);
+        queue.enqueueDeferred('tab-1', 'First message');
+        queue.enqueueDeferred('tab-1', 'Second message');
+        final run = queue.startQueueLoop(
+          'tab-1',
+          maxRounds: 1,
+          intervalSeconds: 2,
+        );
+        await queue.waitForIdle('tab-1');
+
+        expect(run.intervalSeconds, 2);
+        final sendGap = adapter.receivedAt[1].difference(adapter.receivedAt[0]);
+        expect(
+          sendGap,
+          greaterThanOrEqualTo(const Duration(milliseconds: 1900)),
+        );
+        expect(sendGap, lessThan(const Duration(milliseconds: 2900)));
       },
     );
 

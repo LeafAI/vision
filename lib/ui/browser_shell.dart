@@ -825,7 +825,7 @@ class _BrowserShellState extends State<BrowserShell> {
                           run?.status == QueueLoopStatus.queued) ...[
                         const SizedBox(width: 8),
                         Text(
-                          'Round ${run!.completedRounds + 1}/${run.maxRounds}',
+                          'Round ${run!.completedRounds + 1}/${run.maxRounds} · ${run.intervalSeconds}s gap',
                           style: const TextStyle(
                             fontSize: 11,
                             color: Color(0xFF9BB3FF),
