@@ -12,15 +12,19 @@ import '../automation/prompt_queue.dart';
 import '../browser/browser_tab_manager.dart';
 import '../models/browser_tab.dart';
 import '../persistence/browser_session_store.dart';
+import '../workspace/instance_config.dart';
 
 class BrowserShell extends StatefulWidget {
-  const BrowserShell({super.key});
+  const BrowserShell({required this.instanceConfig, super.key});
+
+  final VisionInstanceConfig instanceConfig;
   @override
   State<BrowserShell> createState() => _BrowserShellState();
 }
 
 class _BrowserShellState extends State<BrowserShell> {
   late final BrowserTabManager _tabs;
+  late final WorkspaceService _workspaceService;
   late final BrowserAutomationService _automation;
   late final DeepSeekAdapter _deepSeek;
   late final PromptQueue _queue;
@@ -47,12 +51,15 @@ class _BrowserShellState extends State<BrowserShell> {
   @override
   void initState() {
     super.initState();
+    _workspaceService = const WorkspaceService();
     _tabs = BrowserTabManager(createInitialTab: false);
     _automation = BrowserAutomationService(_tabs);
     _deepSeek = DeepSeekAdapter(_automation);
-    _ruleStore = BrowserRuleStore();
+    _ruleStore = BrowserRuleStore(namespace: widget.instanceConfig.profileId);
     _ruleEngine = BrowserRuleEngine(_automation);
-    _sessionStore = BrowserSessionStore();
+    _sessionStore = BrowserSessionStore(
+      namespace: widget.instanceConfig.profileId,
+    );
     _queue = PromptQueue(
       adapterForTab: (_) => _deepSeek,
       uriForTab: (id) {
@@ -88,6 +95,47 @@ class _BrowserShellState extends State<BrowserShell> {
             : paused == 0
             ? 'Restored ${_tabs.tabs.length} browser tab(s).'
             : 'Restored ${_tabs.tabs.length} tab(s). $paused queued instruction(s) are paused; resume when ready.';
+      }
+      if (widget.instanceConfig.nativeWorkspaceSupported) {
+        for (final tab in _tabs.tabs) {
+          try {
+            final restoredWorkspace = await _workspaceService.restoreWorkspace(
+              tab.id,
+            );
+            _tabs.updateWorkspace(tab.id, restoredWorkspace);
+            if (tab.workspacePath != null && restoredWorkspace == null) {
+              _notice =
+                  'Workspace access for ${tab.displayTitle} needs to be selected again.';
+            }
+          } catch (error) {
+            // A stale or revoked folder permission must not discard the saved
+            // browser tabs, prompts, or queue progress.
+            _tabs.updateWorkspace(tab.id, null);
+            _notice = 'Could not restore a tab workspace: $error';
+          }
+        }
+      }
+      if (widget.instanceConfig.profileId != 'default' &&
+          !widget.instanceConfig.webStorageIsolationSupported) {
+        _notice =
+            'This macOS version does not support isolated WebKit profiles. Upgrade to macOS 14 or later to isolate browser storage between Vision instances.';
+      }
+      final activeTab = _tabs.activeTab;
+      if (activeTab != null &&
+          activeTab.workspacePath == null &&
+          widget.instanceConfig.launchWorkspacePath != null &&
+          widget.instanceConfig.nativeWorkspaceSupported) {
+        try {
+          final selectedWorkspace = await _workspaceService.chooseWorkspace(
+            tabId: activeTab.id,
+            initialPath: widget.instanceConfig.launchWorkspacePath,
+          );
+          if (selectedWorkspace != null) {
+            _tabs.updateWorkspace(activeTab.id, selectedWorkspace);
+          }
+        } catch (error) {
+          _notice = 'Could not authorize the startup workspace: $error';
+        }
       }
     } catch (error) {
       if (!mounted) return;
@@ -165,6 +213,53 @@ class _BrowserShellState extends State<BrowserShell> {
   void _showNotice(String message) {
     if (!mounted) return;
     setState(() => _notice = message);
+  }
+
+  Future<void> _chooseWorkspace(String tabId) async {
+    final tab = _tabs.tabById(tabId);
+    if (tab == null) return;
+    try {
+      final path = await _workspaceService.chooseWorkspace(
+        tabId: tabId,
+        initialPath: tab.workspacePath,
+      );
+      if (path == null || !mounted) return;
+      _tabs.updateWorkspace(tabId, path);
+      _showNotice('Workspace for this tab set to $path');
+    } catch (error) {
+      _showNotice('Could not set the tab workspace: $error');
+    }
+  }
+
+  Future<void> _closeTab(String tabId) async {
+    if (_tabs.tabById(tabId)?.workspacePath != null) {
+      try {
+        await _workspaceService.clearWorkspace(tabId);
+      } catch (error) {
+        _showNotice('Could not release the tab workspace: $error');
+      }
+    }
+    _tabs.closeTab(tabId);
+  }
+
+  Future<void> _clearWorkspace(String tabId) async {
+    try {
+      await _workspaceService.clearWorkspace(tabId);
+      _tabs.updateWorkspace(tabId, null);
+      _showNotice('The tab workspace has been cleared.');
+    } catch (error) {
+      _showNotice('Could not clear the tab workspace: $error');
+    }
+  }
+
+  String _workspaceLabel(String? path) {
+    if (path == null || path.isEmpty) return 'Set workdir';
+    final normalized = path.replaceAll('\\', '/');
+    final name = normalized
+        .split('/')
+        .where((part) => part.isNotEmpty)
+        .lastOrNull;
+    return name ?? path;
   }
 
   Future<void> _navigate() async {
@@ -481,7 +576,7 @@ class _BrowserShellState extends State<BrowserShell> {
                           ),
                           InkWell(
                             borderRadius: BorderRadius.circular(4),
-                            onTap: () => _tabs.closeTab(tab.id),
+                            onTap: () => unawaited(_closeTab(tab.id)),
                             child: const Padding(
                               padding: EdgeInsets.all(4),
                               child: Icon(
@@ -505,6 +600,19 @@ class _BrowserShellState extends State<BrowserShell> {
             tooltip: 'New tab',
             visualDensity: VisualDensity.compact,
           ),
+          if (widget.instanceConfig.profileId != 'default') ...[
+            const SizedBox(width: 8),
+            Tooltip(
+              message: 'Isolated Vision instance profile',
+              child: Text(
+                widget.instanceConfig.profileName,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(fontSize: 11, color: Colors.white54),
+              ),
+            ),
+            const SizedBox(width: 8),
+          ],
         ],
       ),
     ),
@@ -561,7 +669,72 @@ class _BrowserShellState extends State<BrowserShell> {
                 ),
               ),
             ),
-            const SizedBox(width: 8),
+            const SizedBox(width: 6),
+            if (widget.instanceConfig.nativeWorkspaceSupported) ...[
+              PopupMenuButton<String>(
+                tooltip: tab?.workspacePath ?? 'Set a workspace for this tab',
+                onSelected: (value) {
+                  if (tab == null) return;
+                  if (value == 'choose') {
+                    unawaited(_chooseWorkspace(tab.id));
+                  } else if (value == 'clear') {
+                    unawaited(_clearWorkspace(tab.id));
+                  }
+                },
+                itemBuilder: (context) => [
+                  PopupMenuItem(
+                    value: 'choose',
+                    child: Text(
+                      tab?.workspacePath == null
+                          ? 'Choose tab workspace…'
+                          : 'Change tab workspace…',
+                    ),
+                  ),
+                  if (tab?.workspacePath != null)
+                    const PopupMenuItem(
+                      value: 'clear',
+                      child: Text('Clear tab workspace'),
+                    ),
+                ],
+                child: Container(
+                  constraints: const BoxConstraints(maxWidth: 138),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 6,
+                  ),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF11141B),
+                    borderRadius: BorderRadius.circular(16),
+                    border: Border.all(color: const Color(0xFF343A47)),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const Icon(
+                        Icons.folder_open,
+                        size: 15,
+                        color: Color(0xFF9BB3FF),
+                      ),
+                      const SizedBox(width: 5),
+                      Flexible(
+                        child: Text(
+                          _workspaceLabel(tab?.workspacePath),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(fontSize: 11),
+                        ),
+                      ),
+                      const Icon(
+                        Icons.arrow_drop_down,
+                        size: 15,
+                        color: Colors.white54,
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
+            const SizedBox(width: 4),
             IconButton(
               onPressed: _editRules,
               icon: const Icon(Icons.rule, size: 20),
@@ -618,6 +791,7 @@ class _BrowserShellState extends State<BrowserShell> {
         windowId: tab.windowId,
         initialUrlRequest: URLRequest(url: WebUri(tab.url)),
         initialSettings: InAppWebViewSettings(
+          containerId: widget.instanceConfig.webContainerId,
           javaScriptEnabled: true,
           useShouldOverrideUrlLoading: true,
           mediaPlaybackRequiresUserGesture: true,
@@ -639,7 +813,7 @@ class _BrowserShellState extends State<BrowserShell> {
         },
         onCloseWindow: (controller) {
           final popupTabId = _tabs.tabIdForController(controller);
-          if (popupTabId != null) _tabs.closeTab(popupTabId);
+          if (popupTabId != null) unawaited(_closeTab(popupTabId));
         },
         onLoadStart: (controller, url) => _tabs.updateTab(
           tab.id,

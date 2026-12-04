@@ -5,6 +5,8 @@ Vision is a Flutter desktop browser built around a simple idea: each browser tab
 ## Current foundation
 
 - Multi-tab browser workspace with independent native WebView instances.
+- Per-tab workspace folders, selected through the native macOS folder picker and retained with security-scoped bookmarks.
+- Optional named Vision instance profiles: session history and browser rules use separate preference namespaces, and macOS 14+ uses a separate persistent WebKit data container for each named profile. Tabs in one instance continue to share that instance's website login.
 - Address bar, navigation history, page progress, and per-tab page state.
 - One WebView API across macOS, Windows, and Linux (Linux uses WPE WebKit).
 - A JavaScript automation API for selector-based clicks, filling, reading text, waiting for elements, and evaluating page scripts.
@@ -26,6 +28,17 @@ Vision is a Flutter desktop browser built around a simple idea: each browser tab
 flutter pub get
 flutter run -d macos
 ```
+
+On first use, sign in to DeepSeek in the browser tab. Use the folder button beside the address bar to assign a different local workspace folder to each tab; macOS asks for access and Vision saves a security-scoped bookmark so access can be restored after relaunch. The folder association is native app context. The current DeepSeek WebView automation does not include a local shell or agent bridge, so the website itself cannot read files from the selected folder yet.
+
+For separate browser processes, launch named profiles with a workspace path:
+
+```bash
+open -n -a /Applications/Vision.app --args --profile apexes --workspace "$HOME/src/oss/apexes"
+open -n -a /Applications/Vision.app --args --profile vision --workspace "$HOME/src/oss/vision"
+```
+
+A `--workspace` argument without `--profile` derives a stable profile name from the absolute workspace path. The first launch asks you to authorize that folder. Use a distinct profile name for each independently isolated instance; launching the same profile again intentionally reuses its browser data and saved session. The original default profile keeps the existing Vision session and WebKit cookies. Named WebKit storage isolation requires macOS 14 or newer; on macOS 12–13, Vision displays a warning and named profiles still isolate saved app preferences but fall back to the default WebKit storage container.
 
 On first use, sign in to DeepSeek in the browser tab. Loop queue mode is enabled by default: add several instructions, edit, reorder, or remove each unsent message independently, enter any positive whole number of complete queue rounds (default 5) in loop mode, and configure the delay in seconds between queued messages (default 0) in either mode. The message list is shown in execution order, and edits are locked once a loop starts. Vision sends each instruction once per round, one by one in FIFO order, and automatically repeats the full queue until the selected round limit is reached. In both loop and one-shot FIFO modes, the optional delay is applied between every pair of messages, including the boundary between rounds; set it to 0 to send the next message as soon as the previous response finishes. In loop mode, press **Start loop** to begin the configured rounds. Each next round continues in the same DeepSeek conversation with all earlier queue responses in context. Turn **Loop queue** off to use one-shot FIFO behavior while keeping the same inter-message delay setting. Use **Pause** to finish the current website response and suspend the queue, then **Resume** to continue from the next unsent message without repeating the completed response; an uncertain in-flight request is marked interrupted for manual inspection before retrying. Queue loops interrupted by an app restart are paused for review and are never automatically replayed. This is an LLM-driven browser conversation loop: Vision does not itself access local repositories, run shell commands or tests, or independently verify external acceptance criteria. For engineering workflows, ask the model to use tools available in that DeepSeek session and state the evidence it checked.
 
@@ -63,7 +76,7 @@ The cross-platform WebView dependency is an actively maintained community fork o
 
 - DeepSeek's composer, response, and session controls use fallback DOM selectors and accessible labels. DeepSeek can change its DOM; built-in selectors currently use conservative fallbacks, while user rules can add readiness checks and page-specific actions.
 - Context handoff currently carries a bounded history of completed prompts and responses. It is not yet an LLM-generated semantic summary.
-- Browser tabs and instruction history are restored from local application preferences. Restored pending instructions remain paused until the user resumes them; work that was in flight at shutdown is marked interrupted to avoid silently duplicating a submission.
+- Browser tabs, per-tab workspace associations, instance-scoped browser rules, and instruction history are restored from local application preferences. Restored pending instructions remain paused until the user resumes them; work that was in flight at shutdown is marked interrupted to avoid silently duplicating a submission.
 - Response completion uses assistant DOM text and a stability window. Validate it against live DeepSeek sessions before unattended use.
 
 ## Build a macOS installer

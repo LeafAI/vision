@@ -5,8 +5,6 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../automation/prompt_queue.dart';
 import '../models/browser_tab.dart';
 
-const _sessionPreferenceKey = 'vision.browser.session.v1';
-
 class BrowserSession {
   const BrowserSession({
     required this.tabs,
@@ -74,6 +72,13 @@ class BrowserSession {
 /// Stores only local browser session state. Persisted queued instructions are
 /// restored paused so an app restart can never silently submit a prompt again.
 class BrowserSessionStore {
+  BrowserSessionStore({String namespace = 'default'})
+    : _sessionPreferenceKey = namespace == 'default'
+          ? 'vision.browser.session.v1'
+          : 'vision.$namespace.browser.session.v1';
+
+  final String _sessionPreferenceKey;
+
   Future<BrowserSession?> load() async {
     final preferences = await SharedPreferences.getInstance();
     final encoded = preferences.getString(_sessionPreferenceKey);

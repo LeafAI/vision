@@ -1,7 +1,10 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:vision/automation/browser_rules.dart';
 
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  setUp(() => SharedPreferences.setMockInitialValues({}));
   group('BrowserRule', () {
     const rule = BrowserRule(
       id: 'deepseek-ready',
@@ -53,6 +56,35 @@ void main() {
         );
       },
     );
+    test('isolates browser rules by Vision instance profile', () async {
+      const apexesRule = BrowserRule(
+        id: 'apexes-only',
+        name: 'Apexes only',
+        hosts: ['chat.deepseek.com'],
+        trigger: RuleTrigger.pageLoaded,
+        actions: [
+          BrowserRuleAction(type: RuleActionType.waitFor, selector: '#apexes'),
+        ],
+      );
+      const visionRule = BrowserRule(
+        id: 'vision-only',
+        name: 'Vision only',
+        hosts: ['chat.deepseek.com'],
+        trigger: RuleTrigger.pageLoaded,
+        actions: [
+          BrowserRuleAction(type: RuleActionType.waitFor, selector: '#vision'),
+        ],
+      );
+      final apexesStore = BrowserRuleStore(namespace: 'apexes');
+      final visionStore = BrowserRuleStore(namespace: 'vision');
+      await apexesStore.save([apexesRule]);
+      await visionStore.save([visionRule]);
+
+      expect((await apexesStore.load()).single.id, 'apexes-only');
+      expect((await visionStore.load()).single.id, 'vision-only');
+      expect(await BrowserRuleStore().load(), isEmpty);
+    });
+
     test('round-trips declarative actions through JSON', () {
       final restored = BrowserRule.fromJson(rule.toJson());
       expect(restored.id, rule.id);

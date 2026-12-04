@@ -41,7 +41,12 @@ class BrowserTabManager extends ChangeNotifier {
     for (final restored in restoredTabs) {
       if (_tabs.any((tab) => tab.id == restored.id)) continue;
       final url = normalizeBrowserUrl(restored.url);
-      final tab = BrowserTab(id: restored.id, url: url, title: restored.title);
+      final tab = BrowserTab(
+        id: restored.id,
+        url: url,
+        title: restored.title,
+        workspacePath: restored.workspacePath,
+      );
       _tabs.add(tab);
       final suffix = RegExp(r'^tab-([0-9]+)$').firstMatch(tab.id);
       final number = int.tryParse(suffix?.group(1) ?? '') ?? 0;
@@ -106,6 +111,13 @@ class BrowserTabManager extends ChangeNotifier {
       if (identical(entry.value, controller)) return entry.key;
     }
     return null;
+  }
+
+  void updateWorkspace(String tabId, String? workspacePath) {
+    final tab = tabById(tabId);
+    if (tab == null || tab.workspacePath == workspacePath) return;
+    tab.workspacePath = workspacePath;
+    notifyListeners();
   }
 
   void updateTab(

@@ -18,6 +18,7 @@ void main() {
         id: 'tab-3',
         url: 'https://chat.deepseek.com/chat',
         title: 'DeepSeek',
+        workspacePath: '/Users/test/work/apexes',
       );
       final completed =
           AutomationTask(
@@ -49,6 +50,7 @@ void main() {
 
       expect(restored, isNotNull);
       expect(restored!.tabs.single.url, tab.url);
+      expect(restored.tabs.single.workspacePath, tab.workspacePath);
       expect(restored.activeTabId, tab.id);
       expect(restored.tasks, hasLength(2));
       expect(restored.tasks.first.response, completed.response);
@@ -56,6 +58,46 @@ void main() {
       expect(restored.tasks.last.status, TaskStatus.queued);
       expect(restored.tasks.last.delayBeforeSendSeconds, 4);
       expect(restored.tasks.last.submittedAt, DateTime.utc(2026, 12, 4, 10));
+    });
+
+    test('isolates persisted sessions by Vision instance profile', () async {
+      final apexesStore = BrowserSessionStore(namespace: 'apexes');
+      final visionStore = BrowserSessionStore(namespace: 'vision');
+      final apexesTab = BrowserTab(
+        id: 'tab-1',
+        url: 'https://chat.deepseek.com/',
+        workspacePath: '/work/apexes',
+      );
+      final visionTab = BrowserTab(
+        id: 'tab-1',
+        url: 'https://chat.deepseek.com/',
+        workspacePath: '/work/vision',
+      );
+
+      await apexesStore.save(
+        BrowserSession(
+          tabs: [apexesTab],
+          activeTabId: apexesTab.id,
+          tasks: const [],
+        ),
+      );
+      await visionStore.save(
+        BrowserSession(
+          tabs: [visionTab],
+          activeTabId: visionTab.id,
+          tasks: const [],
+        ),
+      );
+
+      expect(
+        (await apexesStore.load())!.tabs.single.workspacePath,
+        '/work/apexes',
+      );
+      expect(
+        (await visionStore.load())!.tabs.single.workspacePath,
+        '/work/vision',
+      );
+      expect((await BrowserSessionStore().load()), isNull);
     });
 
     test('persists whole-queue loop configuration and progress', () async {

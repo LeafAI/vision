@@ -4,10 +4,12 @@ class BrowserTab {
     required this.url,
     this.title = 'New tab',
     this.windowId,
+    this.workspacePath,
   });
 
   final String id;
   final int? windowId;
+  String? workspacePath;
   String url;
   String title;
   int progress = 0;
@@ -22,6 +24,7 @@ class BrowserTab {
     'id': id,
     'url': _urlForSession(url),
     'title': title,
+    if (workspacePath != null) 'workspacePath': workspacePath,
   };
 
   factory BrowserTab.fromSessionJson(Map<String, dynamic> json) {
@@ -39,6 +42,9 @@ class BrowserTab {
       id: id,
       url: url,
       title: title is String && title.isNotEmpty ? title : 'New tab',
+      workspacePath: json['workspacePath'] is String
+          ? json['workspacePath'] as String
+          : null,
     );
   }
 

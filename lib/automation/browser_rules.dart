@@ -91,7 +91,12 @@ class BrowserRule {
 }
 
 class BrowserRuleStore {
-  static const _storageKey = 'vision.browser.rules.v1';
+  BrowserRuleStore({String namespace = 'default'})
+    : _storageKey = namespace == 'default'
+          ? 'vision.browser.rules.v1'
+          : 'vision.$namespace.browser.rules.v1';
+
+  final String _storageKey;
   Future<List<BrowserRule>> load() async {
     final preferences = await SharedPreferences.getInstance();
     final raw = preferences.getString(_storageKey);
