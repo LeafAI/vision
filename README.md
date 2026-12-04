@@ -10,7 +10,7 @@ Vision is a Flutter desktop browser built around a simple idea: each browser tab
 - A JavaScript automation API for selector-based clicks, filling, reading text, waiting for elements, and evaluating page scripts.
 - JSON rules scoped to hosts, optional path prefixes, and page-load / before-prompt triggers.
 - FIFO prompt queues per tab; different tabs can execute independently.
-- Bounded loop tasks that send iterative follow-up prompts until DeepSeek explicitly marks the acceptance criteria complete, or the configured round limit is reached; active tasks can be stopped after their current response.
+- Queue-wide loop mode (enabled by default): process all queued instructions in FIFO order, then repeat the entire queue for a configurable number of rounds; active work can be stopped after its current response.
 - Initial DeepSeek adapter for waiting on the composer, prompt submission, response-stability detection, context-limit detection, and new-session handoff.
 
 ## Requirements
@@ -27,7 +27,7 @@ flutter pub get
 flutter run -d macos
 ```
 
-On first use, sign in to DeepSeek in the browser tab. Add instructions in the lower queue panel. Prompts run sequentially for that tab; other tabs have independent queues. Switch **Loop** on to provide a goal and acceptance criteria, then choose 3, 5, or 10 rounds. Vision feeds each response into the next iteration and stops only when the assistant ends its response with `[[VISION_LOOP_DONE]]`; otherwise the task enters **Review** at the round limit. Use the stop control to cancel a queued instruction before submission or ask an active instruction/loop to stop after its current response; already-submitted prompts cannot be recalled. This is an LLM-driven browser conversation loop: it does not itself access local repositories, run shell commands or tests, or independently verify external acceptance criteria. For engineering workflows, ask the model to use tools available in that DeepSeek session and state the evidence it checked.
+On first use, sign in to DeepSeek in the browser tab. Loop queue mode is enabled by default: add several instructions, edit, reorder, or remove each unsent message independently, choose the maximum number of complete queue rounds (1–20, default 5), then press **Start loop**. The message list is shown in execution order, and edits are locked once a loop starts. Vision sends each instruction once per round, one by one in FIFO order, and automatically repeats the full queue until the selected round limit is reached. Each next round continues in the same DeepSeek conversation with all earlier queue responses in context. Turn **Loop queue** off to retain the original immediate, one-shot FIFO behavior. Use the stop control to cancel a queued instruction before submission or ask an active instruction/queue loop to stop after its current response; already-submitted prompts cannot be recalled. Queue loops interrupted by an app restart are paused for review and are never automatically replayed. This is an LLM-driven browser conversation loop: Vision does not itself access local repositories, run shell commands or tests, or independently verify external acceptance criteria. For engineering workflows, ask the model to use tools available in that DeepSeek session and state the evidence it checked.
 
 ## Browser rules
 

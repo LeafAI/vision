@@ -104,6 +104,158 @@ void main() {
       },
     );
 
+    test('edits, reorders and removes loop messages independently', () async {
+      final first = queue.enqueueDeferred('tab-1', 'First message');
+      final second = queue.enqueueDeferred('tab-1', 'Second message');
+      final third = queue.enqueueDeferred('tab-1', 'Third message');
+      final fourth = queue.enqueueDeferred('tab-1', 'Fourth message');
+
+      expect(queue.editQueuedTask(second.id, '  Revised second  '), isTrue);
+      expect(second.prompt, 'Revised second');
+      expect(queue.moveQueuedTask(fourth.id, -1), isTrue);
+      expect(queue.moveQueuedTask(fourth.id, -1), isTrue);
+      expect(queue.removeQueuedTask(second.id), isTrue);
+      expect(
+        queue.tasks.where((task) => task.deferred).map((task) => task.id),
+        [first.id, fourth.id, third.id],
+      );
+
+      final run = queue.startQueueLoop('tab-1', maxRounds: 1);
+      await queue.waitForIdle('tab-1');
+      expect(run.status, QueueLoopStatus.completed);
+      expect(adapter.received, hasLength(3));
+      expect(adapter.received[0], contains('First message'));
+      expect(adapter.received[1], contains('Fourth message'));
+      expect(adapter.received[2], contains('Third message'));
+      expect(queue.canEditQueuedTask(first.id), isFalse);
+    });
+
+    test(
+      'whole-queue loop excludes instructions submitted in one-shot mode',
+      () async {
+        final oneShot = queue.enqueue('tab-1', 'Immediate one-shot');
+        await queue.waitForIdle('tab-1');
+        final deferred = queue.enqueueDeferred('tab-1', 'Loop-only message');
+
+        expect(queue.hasQueuedTasksForTab('tab-1'), isTrue);
+        final run = queue.startQueueLoop('tab-1', maxRounds: 1);
+        await queue.waitForIdle('tab-1');
+
+        expect(oneShot.status, TaskStatus.completed);
+        expect(run.taskIds, [deferred.id]);
+        expect(adapter.received, hasLength(2));
+        expect(adapter.received.first, 'Immediate one-shot');
+        expect(adapter.received.last, contains('Loop-only message'));
+      },
+    );
+
+    test(
+      'repeats the complete deferred queue in FIFO order for each round',
+      () async {
+        final first = queue.enqueueDeferred('tab-1', 'Step one: plan');
+        final second = queue.enqueueDeferred('tab-1', 'Step two: implement');
+
+        expect(adapter.received, isEmpty);
+        expect(queue.hasQueuedTasksForTab('tab-1'), isTrue);
+        final run = queue.startQueueLoop('tab-1', maxRounds: 3);
+        await queue.waitForIdle('tab-1');
+
+        expect(run.status, QueueLoopStatus.completed);
+        expect(run.completedRounds, 3);
+        expect(run.maxRounds, 3);
+        expect(first.iteration, 3);
+        expect(second.iteration, 3);
+        expect(first.iterationResponses, hasLength(3));
+        expect(second.iterationResponses, hasLength(3));
+        expect(adapter.received, hasLength(6));
+        expect(adapter.received[0], contains('round 1/3'));
+        expect(adapter.received[0], contains('Step one: plan'));
+        expect(adapter.received[1], contains('Step two: implement'));
+        expect(adapter.received[2], contains('round 2/3'));
+        expect(adapter.received[2], contains('Step one: plan'));
+        expect(adapter.received[3], contains('Step two: implement'));
+        expect(adapter.received[4], contains('round 3/3'));
+        expect(adapter.received[5], contains('Step two: implement'));
+        expect(first.status, TaskStatus.completed);
+        expect(second.status, TaskStatus.completed);
+      },
+    );
+
+    test(
+      'stops a whole queue loop after the current instruction response',
+      () async {
+        final gate = Completer<void>();
+        adapter.gate = gate;
+        final first = queue.enqueueDeferred('tab-1', 'First item');
+        final second = queue.enqueueDeferred('tab-1', 'Second item');
+        final run = queue.startQueueLoop('tab-1', maxRounds: 5);
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+
+        expect(queue.stopQueueLoop(run.id), isTrue);
+        expect(queue.editQueuedTask(second.id, 'Changed mid-run'), isFalse);
+        expect(queue.removeQueuedTask(second.id), isFalse);
+        expect(queue.moveQueuedTask(second.id, -1), isFalse);
+        gate.complete();
+        await queue.waitForIdle('tab-1');
+
+        expect(run.status, QueueLoopStatus.stopped);
+        expect(first.status, TaskStatus.stopped);
+        expect(second.status, TaskStatus.queued);
+        expect(adapter.received, hasLength(1));
+      },
+    );
+
+    test('restores an interrupted queue loop without replaying it', () async {
+      final activeTask = AutomationTask(
+        id: 'tab-6-task-1',
+        tabId: 'tab-6',
+        prompt: 'Possibly submitted step',
+        deferred: true,
+      )..status = TaskStatus.running;
+      final nextTask = AutomationTask(
+        id: 'tab-6-task-2',
+        tabId: 'tab-6',
+        prompt: 'Next step',
+        deferred: true,
+      );
+      final run =
+          QueueLoopRun(
+              id: 'tab-6-loop-1',
+              tabId: 'tab-6',
+              taskIds: [activeTask.id, nextTask.id],
+              maxRounds: 4,
+            )
+            ..currentRound = 2
+            ..currentTaskIndex = 0
+            ..completedRounds = 1
+            ..status = QueueLoopStatus.running;
+      final restored = PromptQueue(
+        adapterForTab: (_) => adapter,
+        uriForTab: (_) => Uri.parse('https://chat.deepseek.com/'),
+      );
+      addTearDown(restored.dispose);
+
+      restored.restoreTasks([activeTask, nextTask]);
+      restored.restoreQueueLoops([run]);
+      restored.resumePending('tab-6');
+      await restored.waitForIdle('tab-6');
+
+      expect(run.status, QueueLoopStatus.interrupted);
+      expect(activeTask.status, TaskStatus.interrupted);
+      expect(nextTask.status, TaskStatus.queued);
+      expect(adapter.received, isEmpty);
+    });
+
+    test('does not resume deferred loop items as standalone prompts', () async {
+      final deferred = queue.enqueueDeferred('tab-1', 'Whole queue item');
+      expect(queue.hasPausedTasksForTab('tab-1'), isFalse);
+      queue.resumePending('tab-1');
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+
+      expect(deferred.status, TaskStatus.queued);
+      expect(adapter.received, isEmpty);
+    });
+
     test('runs a loop until the acceptance marker is returned', () async {
       adapter.scriptedResponses.addAll([
         'First pass: inspect the problem and identify gaps.',

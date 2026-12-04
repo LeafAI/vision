@@ -21,6 +21,92 @@ enum TaskStatus {
 
 enum TaskMode { single, loop }
 
+enum QueueLoopStatus {
+  queued,
+  running,
+  completed,
+  failed,
+  stopped,
+  interrupted,
+}
+
+class QueueLoopRun {
+  QueueLoopRun({
+    required this.id,
+    required this.tabId,
+    required List<String> taskIds,
+    required this.maxRounds,
+    DateTime? createdAt,
+  }) : taskIds = List.unmodifiable(taskIds),
+       createdAt = createdAt ?? DateTime.now();
+
+  final String id;
+  final String tabId;
+  final List<String> taskIds;
+  final int maxRounds;
+  final DateTime createdAt;
+  int currentRound = 1;
+  int currentTaskIndex = 0;
+  int completedRounds = 0;
+  QueueLoopStatus status = QueueLoopStatus.queued;
+  bool stopRequested = false;
+  String? error;
+
+  Map<String, dynamic> toJson() => {
+    'id': id,
+    'tabId': tabId,
+    'taskIds': taskIds,
+    'maxRounds': maxRounds,
+    'createdAt': createdAt.toIso8601String(),
+    'currentRound': currentRound,
+    'currentTaskIndex': currentTaskIndex,
+    'completedRounds': completedRounds,
+    'status': status.name,
+    'stopRequested': stopRequested,
+    'error': error,
+  };
+
+  factory QueueLoopRun.fromJson(Map<String, dynamic> json) {
+    final id = json['id'];
+    final tabId = json['tabId'];
+    final taskIds = json['taskIds'];
+    final createdAt = DateTime.tryParse(json['createdAt'] as String? ?? '');
+    if (id is! String ||
+        tabId is! String ||
+        taskIds is! List ||
+        taskIds.isEmpty ||
+        taskIds.any((value) => value is! String) ||
+        createdAt == null ||
+        !RegExp(r'^tab-[0-9]+$').hasMatch(tabId) ||
+        !id.startsWith('$tabId-loop-')) {
+      throw const FormatException('Invalid persisted queue loop.');
+    }
+    final run = QueueLoopRun(
+      id: id,
+      tabId: tabId,
+      taskIds: taskIds.cast<String>(),
+      maxRounds: ((json['maxRounds'] as num?)?.toInt() ?? 5).clamp(1, 20),
+      createdAt: createdAt,
+    );
+    run.currentRound = ((json['currentRound'] as num?)?.toInt() ?? 1).clamp(
+      1,
+      run.maxRounds,
+    );
+    run.currentTaskIndex = ((json['currentTaskIndex'] as num?)?.toInt() ?? 0)
+        .clamp(0, run.taskIds.length);
+    run.completedRounds = ((json['completedRounds'] as num?)?.toInt() ?? 0)
+        .clamp(0, run.maxRounds);
+    final statusName = json['status'];
+    run.status = QueueLoopStatus.values.firstWhere(
+      (value) => value.name == statusName,
+      orElse: () => QueueLoopStatus.queued,
+    );
+    run.stopRequested = json['stopRequested'] == true;
+    run.error = json['error'] as String?;
+    return run;
+  }
+}
+
 class AutomationTask {
   AutomationTask({
     required this.id,
@@ -30,15 +116,17 @@ class AutomationTask {
     this.mode = TaskMode.single,
     this.acceptanceCriteria = '',
     this.maxIterations = 5,
+    this.deferred = false,
   }) : createdAt = createdAt ?? DateTime.now();
 
   final String id;
   final String tabId;
-  final String prompt;
+  String prompt;
   final DateTime createdAt;
   final TaskMode mode;
   final String acceptanceCriteria;
   final int maxIterations;
+  final bool deferred;
   int iteration = 0;
   final List<String> iterationResponses = [];
   TaskStatus status = TaskStatus.queued;
@@ -62,6 +150,7 @@ class AutomationTask {
     'iteration': iteration,
     'iterationResponses': iterationResponses,
     'stopRequested': stopRequested,
+    'deferred': deferred,
   };
 
   factory AutomationTask.fromJson(Map<String, dynamic> json) {
@@ -94,6 +183,7 @@ class AutomationTask {
         1,
         20,
       ),
+      deferred: json['deferred'] == true,
     );
     final status = TaskStatus.values.where((value) => value.name == statusName);
     task.status = status.isEmpty ? TaskStatus.queued : status.first;
@@ -140,9 +230,12 @@ class PromptQueue extends ChangeNotifier {
   final Uri? Function(String tabId) uriForTab;
   final Future<void> Function(String tabId)? beforePrompt;
   final List<AutomationTask> _tasks = [];
+  final List<QueueLoopRun> _queueLoops = [];
   final Map<String, Future<void>> _tails = {};
   final Map<String, int> _taskCounters = {};
   final Set<String> _scheduledTaskIds = {};
+  final Set<String> _scheduledLoopIds = {};
+  final Map<String, int> _loopCounters = {};
   bool _disposed = false;
 
   @override
@@ -156,7 +249,27 @@ class PromptQueue extends ChangeNotifier {
   }
 
   List<AutomationTask> get tasks => List.unmodifiable(_tasks);
+  List<QueueLoopRun> get queueLoops => List.unmodifiable(_queueLoops);
   bool get isBusy => _tails.isNotEmpty;
+
+  QueueLoopRun? queueLoopForTab(String tabId) {
+    for (final run in _queueLoops.reversed) {
+      if (run.tabId == tabId &&
+          (run.status == QueueLoopStatus.queued ||
+              run.status == QueueLoopStatus.running ||
+              run.status == QueueLoopStatus.interrupted)) {
+        return run;
+      }
+    }
+    return null;
+  }
+
+  QueueLoopRun? activeQueueLoopForTab(String tabId) {
+    final run = queueLoopForTab(tabId);
+    return run != null && run.status != QueueLoopStatus.interrupted
+        ? run
+        : null;
+  }
 
   /// Rehydrates tasks without running them. A task that was in flight when
   /// the process stopped is marked interrupted and requires an explicit retry.
@@ -181,27 +294,64 @@ class PromptQueue extends ChangeNotifier {
     _notify();
   }
 
-  bool hasPausedTasksForTab(String tabId) => _tasks.any(
+  /// Restores loop metadata without replaying a possibly submitted prompt.
+  void restoreQueueLoops(Iterable<QueueLoopRun> restoredRuns) {
+    for (final run in restoredRuns) {
+      if (_queueLoops.any((existing) => existing.id == run.id)) continue;
+      if (run.status == QueueLoopStatus.running) {
+        run.status = QueueLoopStatus.interrupted;
+        run.error =
+            'The app closed during this queue loop. Check the current DeepSeek response before restarting the cycle.';
+        run.stopRequested = false;
+      }
+      _queueLoops.add(run);
+      final suffix = int.tryParse(run.id.split('-').last) ?? 0;
+      if (suffix > (_loopCounters[run.tabId] ?? 0)) {
+        _loopCounters[run.tabId] = suffix;
+      }
+    }
+    _notify();
+  }
+
+  bool hasQueuedTasksForTab(String tabId) => _tasks.any(
     (task) =>
         task.tabId == tabId &&
+        task.deferred &&
+        task.status == TaskStatus.queued &&
         !_scheduledTaskIds.contains(task.id) &&
-        (task.status == TaskStatus.queued ||
-            task.status == TaskStatus.interrupted),
+        !_queueLoops.any(
+          (run) =>
+              run.tabId == tabId &&
+              (run.status == QueueLoopStatus.queued ||
+                  run.status == QueueLoopStatus.running) &&
+              run.taskIds.contains(task.id),
+        ),
+  );
+
+  bool _isResumableStandaloneTask(AutomationTask task) =>
+      !task.deferred &&
+      !_scheduledTaskIds.contains(task.id) &&
+      !_queueLoops.any(
+        (run) =>
+            run.taskIds.contains(task.id) &&
+            run.status == QueueLoopStatus.interrupted,
+      ) &&
+      (task.status == TaskStatus.queued ||
+          task.status == TaskStatus.interrupted);
+
+  bool hasPausedTasksForTab(String tabId) => _tasks.any(
+    (task) => task.tabId == tabId && _isResumableStandaloneTask(task),
   );
 
   int pausedTaskCountForTab(String tabId) => _tasks
-      .where(
-        (task) =>
-            task.tabId == tabId &&
-            !_scheduledTaskIds.contains(task.id) &&
-            (task.status == TaskStatus.queued ||
-                task.status == TaskStatus.interrupted),
-      )
+      .where((task) => task.tabId == tabId && _isResumableStandaloneTask(task))
       .length;
 
   /// Resumes restored queued tasks in their original order for one tab.
   void resumePending(String tabId) {
-    for (final task in _tasks.where((task) => task.tabId == tabId)) {
+    for (final task in _tasks.where(
+      (task) => task.tabId == tabId && _isResumableStandaloneTask(task),
+    )) {
       if (task.status != TaskStatus.queued &&
           task.status != TaskStatus.interrupted) {
         continue;
@@ -286,6 +436,253 @@ class PromptQueue extends ChangeNotifier {
     return task;
   }
 
+  /// Adds an instruction to the active tab's queue without sending it yet.
+  /// The user can then start a loop over the complete FIFO batch.
+  AutomationTask enqueueDeferred(String tabId, String prompt) {
+    if (queueLoopForTab(tabId) != null) {
+      throw StateError(
+        'Wait until the current queue loop is finished before adding messages.',
+      );
+    }
+    final trimmed = prompt.trim();
+    if (trimmed.isEmpty) {
+      throw ArgumentError.value(prompt, 'prompt', 'Cannot be empty');
+    }
+    final counter = (_taskCounters[tabId] ?? 0) + 1;
+    _taskCounters[tabId] = counter;
+    final task = AutomationTask(
+      id: '$tabId-task-$counter',
+      tabId: tabId,
+      prompt: trimmed,
+      deferred: true,
+    );
+    _tasks.add(task);
+    _notify();
+    return task;
+  }
+
+  /// True only while an unsent loop-queue message can be edited/reordered.
+  bool canEditQueuedTask(String taskId) {
+    final task = _taskById(taskId);
+    return task != null &&
+        task.deferred &&
+        task.status == TaskStatus.queued &&
+        !_scheduledTaskIds.contains(task.id) &&
+        queueLoopForTab(task.tabId) == null;
+  }
+
+  bool editQueuedTask(String taskId, String prompt) {
+    final trimmed = prompt.trim();
+    if (trimmed.isEmpty || !canEditQueuedTask(taskId)) return false;
+    _taskById(taskId)!.prompt = trimmed;
+    _notify();
+    return true;
+  }
+
+  bool removeQueuedTask(String taskId) {
+    if (!canEditQueuedTask(taskId)) return false;
+    _tasks.removeWhere((task) => task.id == taskId);
+    _notify();
+    return true;
+  }
+
+  bool canMoveQueuedTask(String taskId, int offset) {
+    if (offset != -1 && offset != 1) return false;
+    if (!canEditQueuedTask(taskId)) return false;
+    final task = _taskById(taskId)!;
+    final queued = _tasks
+        .where(
+          (candidate) =>
+              candidate.tabId == task.tabId &&
+              candidate.deferred &&
+              candidate.status == TaskStatus.queued &&
+              !_scheduledTaskIds.contains(candidate.id),
+        )
+        .toList();
+    final index = queued.indexWhere((candidate) => candidate.id == taskId);
+    return index >= 0 && index + offset >= 0 && index + offset < queued.length;
+  }
+
+  bool moveQueuedTask(String taskId, int offset) {
+    if (!canMoveQueuedTask(taskId, offset)) return false;
+    final task = _taskById(taskId)!;
+    final queued = _tasks
+        .where(
+          (candidate) =>
+              candidate.tabId == task.tabId &&
+              candidate.deferred &&
+              candidate.status == TaskStatus.queued &&
+              !_scheduledTaskIds.contains(candidate.id),
+        )
+        .toList();
+    final index = queued.indexWhere((candidate) => candidate.id == taskId);
+    final sourceIndex = _tasks.indexOf(queued[index]);
+    final targetIndex = _tasks.indexOf(queued[index + offset]);
+    final moved = _tasks.removeAt(sourceIndex);
+    _tasks.insert(targetIndex, moved);
+    _notify();
+    return true;
+  }
+
+  /// Runs every currently queued item for a tab in FIFO order, then repeats
+  /// the full batch until maxRounds have completed or the run is stopped.
+  QueueLoopRun startQueueLoop(String tabId, {int maxRounds = 5}) {
+    if (maxRounds < 1 || maxRounds > 20) {
+      throw RangeError.range(maxRounds, 1, 20, 'maxRounds');
+    }
+    if (queueLoopForTab(tabId) != null) {
+      throw StateError('A queue loop is already active for this tab.');
+    }
+    final taskIds = _tasks
+        .where(
+          (task) =>
+              task.tabId == tabId &&
+              task.deferred &&
+              task.status == TaskStatus.queued &&
+              !_scheduledTaskIds.contains(task.id),
+        )
+        .map((task) => task.id)
+        .toList();
+    if (taskIds.isEmpty) {
+      throw StateError('Add at least one instruction before starting a loop.');
+    }
+    final counter = (_loopCounters[tabId] ?? 0) + 1;
+    _loopCounters[tabId] = counter;
+    final run = QueueLoopRun(
+      id: '$tabId-loop-$counter',
+      tabId: tabId,
+      taskIds: taskIds,
+      maxRounds: maxRounds,
+    );
+    _queueLoops.add(run);
+    _notify();
+    _scheduleQueueLoop(run);
+    return run;
+  }
+
+  /// Requests the complete queue cycle to stop after the current response.
+  bool stopQueueLoop(String runId) {
+    QueueLoopRun? run;
+    for (final candidate in _queueLoops) {
+      if (candidate.id == runId) {
+        run = candidate;
+        break;
+      }
+    }
+    if (run == null ||
+        (run.status != QueueLoopStatus.queued &&
+            run.status != QueueLoopStatus.running) ||
+        run.stopRequested) {
+      return false;
+    }
+    run.stopRequested = true;
+    if (run.status == QueueLoopStatus.queued) {
+      run.status = QueueLoopStatus.stopped;
+      run.error = 'Queue loop stopped before sending any instructions.';
+    } else if (run.currentTaskIndex < run.taskIds.length) {
+      final taskId = run.taskIds[run.currentTaskIndex];
+      final task = _taskById(taskId);
+      if (task?.status == TaskStatus.running) task!.stopRequested = true;
+    }
+    _notify();
+    return true;
+  }
+
+  AutomationTask? _taskById(String id) {
+    for (final task in _tasks) {
+      if (task.id == id) return task;
+    }
+    return null;
+  }
+
+  void _scheduleQueueLoop(QueueLoopRun run) {
+    if (!_scheduledLoopIds.add(run.id)) return;
+    final previous = _tails[run.tabId] ?? Future<void>.value();
+    final execution = previous.then((_) => _executeQueueLoop(run));
+    late final Future<void> tracked;
+    tracked = execution.whenComplete(() {
+      _scheduledLoopIds.remove(run.id);
+      if (identical(_tails[run.tabId], tracked)) _tails.remove(run.tabId);
+      _notify();
+    });
+    _tails[run.tabId] = tracked;
+  }
+
+  Future<void> _executeQueueLoop(QueueLoopRun run) async {
+    if (run.stopRequested || run.status == QueueLoopStatus.stopped) return;
+    run.status = QueueLoopStatus.running;
+    _notify();
+    try {
+      final firstRound = run.currentRound;
+      for (var round = firstRound; round <= run.maxRounds; round++) {
+        final startIndex = round == firstRound ? run.currentTaskIndex : 0;
+        run.currentRound = round;
+        for (var index = startIndex; index < run.taskIds.length; index++) {
+          if (run.stopRequested) {
+            run.status = QueueLoopStatus.stopped;
+            run.error = 'Queue loop stopped at the user’s request.';
+            return;
+          }
+          run.currentTaskIndex = index;
+          final task = _taskById(run.taskIds[index]);
+          if (task == null) continue;
+          if (task.status == TaskStatus.stopped) {
+            run.status = QueueLoopStatus.stopped;
+            run.error = task.error;
+            return;
+          }
+          if (task.status == TaskStatus.interrupted) {
+            run.status = QueueLoopStatus.interrupted;
+            run.error =
+                'An instruction in this loop needs review before the cycle can continue.';
+            return;
+          }
+          task.status = TaskStatus.queued;
+          task.stopRequested = false;
+          task.error = null;
+          task.response = null;
+          _notify();
+          final prompt = _queueRoundPrompt(task.prompt, round, run.maxRounds);
+          await _execute(task, promptOverride: prompt);
+          if (task.status == TaskStatus.stopped) {
+            run.status = QueueLoopStatus.stopped;
+            run.error = task.error;
+            return;
+          }
+          if (task.status != TaskStatus.completed) {
+            run.status = QueueLoopStatus.failed;
+            run.error = task.error ?? 'A queue instruction failed.';
+            return;
+          }
+          task.iteration = round;
+          final response = task.response ?? '';
+          task.iterationResponses.add(response);
+          if (task.iterationResponses.length > 20) {
+            task.iterationResponses.removeAt(0);
+          }
+          run.currentTaskIndex = index + 1;
+          _notify();
+        }
+        run.completedRounds = round;
+        run.currentRound = round + 1;
+        run.currentTaskIndex = 0;
+        _notify();
+      }
+      run.status = QueueLoopStatus.completed;
+    } catch (error) {
+      run.status = QueueLoopStatus.failed;
+      run.error = error.toString();
+    } finally {
+      _notify();
+    }
+  }
+
+  String _queueRoundPrompt(String prompt, int round, int maxRounds) =>
+      'Queue loop round $round/$maxRounds. Execute this queued instruction '
+      'in FIFO order, building on the current conversation and prior queue '
+      'items. Keep any work from earlier rounds and improve or verify it as '
+      'appropriate.\n\nInstruction:\n$prompt';
+
   /// Enqueues a bounded plan/act/review loop. Each iteration is a separate
   /// DeepSeek turn; the model must emit the completion marker only when the
   /// supplied acceptance criteria are satisfied.
@@ -343,7 +740,7 @@ class PromptQueue extends ChangeNotifier {
     await (_tails[tabId] ?? Future<void>.value());
   }
 
-  Future<void> _execute(AutomationTask task) async {
+  Future<void> _execute(AutomationTask task, {String? promptOverride}) async {
     if (task.stopRequested || task.status == TaskStatus.stopped) return;
     task.status = TaskStatus.running;
     _notify();
@@ -390,7 +787,10 @@ class PromptQueue extends ChangeNotifier {
           if (task.mode == TaskMode.loop) {
             await _executeLoopIteration(adapter, task);
           } else {
-            task.response = await adapter.runPrompt(task.tabId, task.prompt);
+            task.response = await adapter.runPrompt(
+              task.tabId,
+              promptOverride ?? task.prompt,
+            );
             if (task.stopRequested) {
               _markStopped(task);
             } else {

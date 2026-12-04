@@ -51,6 +51,53 @@ void main() {
       expect(restored.tasks.last.status, TaskStatus.queued);
     });
 
+    test('persists whole-queue loop configuration and progress', () async {
+      final store = BrowserSessionStore();
+      final tab = BrowserTab(id: 'tab-1', url: 'https://chat.deepseek.com/');
+      final first = AutomationTask(
+        id: 'tab-1-task-1',
+        tabId: 'tab-1',
+        prompt: 'First step',
+        deferred: true,
+      );
+      final second = AutomationTask(
+        id: 'tab-1-task-2',
+        tabId: 'tab-1',
+        prompt: 'Second step',
+        deferred: true,
+      );
+      final run =
+          QueueLoopRun(
+              id: 'tab-1-loop-1',
+              tabId: 'tab-1',
+              taskIds: [first.id, second.id],
+              maxRounds: 7,
+            )
+            ..currentRound = 2
+            ..currentTaskIndex = 1
+            ..completedRounds = 1
+            ..status = QueueLoopStatus.running;
+
+      await store.save(
+        BrowserSession(
+          tabs: [tab],
+          activeTabId: tab.id,
+          tasks: [first, second],
+          queueLoops: [run],
+        ),
+      );
+      final restored = await store.load();
+      final saved = restored!.queueLoops.single;
+
+      expect(saved.maxRounds, 7);
+      expect(saved.taskIds, [first.id, second.id]);
+      expect(saved.currentRound, 2);
+      expect(saved.currentTaskIndex, 1);
+      expect(saved.completedRounds, 1);
+      expect(saved.status, QueueLoopStatus.running);
+      expect(restored.tasks.every((task) => task.deferred), isTrue);
+    });
+
     test('persists loop task settings and iteration history', () async {
       final store = BrowserSessionStore();
       final tab = BrowserTab(id: 'tab-1', url: 'https://chat.deepseek.com/');

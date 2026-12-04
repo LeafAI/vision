@@ -12,17 +12,20 @@ class BrowserSession {
     required this.tabs,
     required this.activeTabId,
     required this.tasks,
+    this.queueLoops = const [],
   });
 
   final List<BrowserTab> tabs;
   final String? activeTabId;
   final List<AutomationTask> tasks;
+  final List<QueueLoopRun> queueLoops;
 
   Map<String, dynamic> toJson() => {
     'version': 1,
     'tabs': tabs.map((tab) => tab.toSessionJson()).toList(),
     'activeTabId': activeTabId,
     'tasks': tasks.map((task) => task.toJson()).toList(),
+    'queueLoops': queueLoops.map((run) => run.toJson()).toList(),
   };
 
   factory BrowserSession.fromJson(Map<String, dynamic> json) {
@@ -31,7 +34,10 @@ class BrowserSession {
     }
     final rawTabs = json['tabs'];
     final rawTasks = json['tasks'];
-    if (rawTabs is! List || rawTasks is! List) {
+    final rawQueueLoops = json['queueLoops'];
+    if (rawTabs is! List ||
+        rawTasks is! List ||
+        (rawQueueLoops != null && rawQueueLoops is! List)) {
       throw const FormatException('Invalid browser session structure.');
     }
 
@@ -47,6 +53,11 @@ class BrowserSession {
         .map((task) => AutomationTask.fromJson(Map<String, dynamic>.from(task)))
         .where((task) => tabIds.contains(task.tabId))
         .toList();
+    final queueLoops = (rawQueueLoops as List? ?? const [])
+        .whereType<Map>()
+        .map((run) => QueueLoopRun.fromJson(Map<String, dynamic>.from(run)))
+        .where((run) => tabIds.contains(run.tabId))
+        .toList();
     final activeTabId = json['activeTabId'];
 
     return BrowserSession(
@@ -55,6 +66,7 @@ class BrowserSession {
           ? activeTabId
           : tabs.lastOrNull?.id,
       tasks: tasks,
+      queueLoops: queueLoops,
     );
   }
 }
@@ -102,12 +114,16 @@ class BrowserSessionStore {
       ...terminal.skip(terminal.length > 50 ? terminal.length - 50 : 0),
       ...pending,
     ];
+    final queueLoops = session.queueLoops
+        .where((run) => tabIds.contains(run.tabId))
+        .toList();
     final boundedSession = BrowserSession(
       tabs: tabs,
       activeTabId: tabIds.contains(session.activeTabId)
           ? session.activeTabId
           : tabs.lastOrNull?.id,
       tasks: retainedTasks,
+      queueLoops: queueLoops,
     );
     final saved = await preferences.setString(
       _sessionPreferenceKey,
