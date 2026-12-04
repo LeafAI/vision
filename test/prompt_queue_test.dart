@@ -282,6 +282,63 @@ void main() {
     );
 
     test(
+      'restarts a completed queue loop from the first item and round',
+      () async {
+        final first = queue.enqueueDeferred(
+          'tab-1',
+          'First restartable message',
+        );
+        final second = queue.enqueueDeferred(
+          'tab-1',
+          'Second restartable message',
+        );
+        final run = queue.startQueueLoop('tab-1', maxRounds: 2);
+        await queue.waitForIdle('tab-1');
+
+        expect(run.status, QueueLoopStatus.completed);
+        expect(run.completedRounds, 2);
+        expect(first.iteration, 2);
+        expect(second.iteration, 2);
+        expect(adapter.received, hasLength(4));
+        expect(queue.queueLoopForTab('tab-1'), isNull);
+        expect(queue.latestQueueLoopForTab('tab-1')?.id, run.id);
+
+        expect(await queue.restartQueueLoop(run.id), isTrue);
+        expect(
+          run.status,
+          anyOf(QueueLoopStatus.queued, QueueLoopStatus.running),
+        );
+        expect(run.currentRound, 1);
+        expect(run.currentTaskIndex, 0);
+        expect(run.completedRounds, 0);
+        expect(first.status, anyOf(TaskStatus.queued, TaskStatus.running));
+        expect(second.status, TaskStatus.queued);
+        expect(first.iteration, 0);
+        expect(first.iterationResponses, isEmpty);
+        expect(second.iterationResponses, isEmpty);
+
+        await queue.waitForIdle('tab-1');
+        expect(run.status, QueueLoopStatus.completed);
+        expect(run.completedRounds, 2);
+        expect(first.iteration, 2);
+        expect(second.iteration, 2);
+        expect(adapter.received, hasLength(8));
+        expect(adapter.received[4], contains('round 1/2'));
+        expect(adapter.received[4], contains('First restartable message'));
+        expect(adapter.received[5], contains('Second restartable message'));
+      },
+    );
+
+    test('does not restart a queue loop that is not completed', () async {
+      final task = queue.enqueueDeferred('tab-1', 'Not completed yet');
+      final run = queue.startQueueLoop('tab-1', maxRounds: 1);
+      expect(await queue.restartQueueLoop(run.id), isFalse);
+      await queue.waitForIdle('tab-1');
+      expect(task.status, TaskStatus.completed);
+      expect(await queue.restartQueueLoop('missing-loop'), isFalse);
+    });
+
+    test(
       'pausing during an inter-message delay skips the next instruction until resumed',
       () async {
         final first = queue.enqueueDeferred('tab-1', 'First message');

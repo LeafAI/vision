@@ -319,6 +319,15 @@ class PromptQueue extends ChangeNotifier {
         : null;
   }
 
+  /// Returns the most recent loop for display, including a completed run that
+  /// the user may choose to restart.
+  QueueLoopRun? latestQueueLoopForTab(String tabId) {
+    for (final run in _queueLoops.reversed) {
+      if (run.tabId == tabId) return run;
+    }
+    return null;
+  }
+
   /// Rehydrates tasks without running them. A task that was in flight when
   /// the process stopped is marked interrupted and requires an explicit retry.
   void restoreTasks(Iterable<AutomationTask> restoredTasks) {
@@ -726,6 +735,57 @@ class PromptQueue extends ChangeNotifier {
     run.stopRequested = false;
     run.status = QueueLoopStatus.queued;
     run.error = null;
+    _notify();
+    _scheduleQueueLoop(run);
+    return true;
+  }
+
+  /// Restarts a fully completed loop from its first saved queue item and
+  /// round. The same task records are reused, with their prior run progress
+  /// cleared so the queue panel reflects the new execution.
+  Future<bool> restartQueueLoop(String runId) async {
+    QueueLoopRun? run;
+    for (final candidate in _queueLoops) {
+      if (candidate.id == runId) {
+        run = candidate;
+        break;
+      }
+    }
+    if (run == null || run.status != QueueLoopStatus.completed) return false;
+
+    final pending = _tails[run.tabId];
+    if (pending != null) await pending;
+    if (run.status != QueueLoopStatus.completed ||
+        queueLoopForTab(run.tabId) != null) {
+      return false;
+    }
+
+    final tasks = run.taskIds.map(_taskById).toList();
+    if (tasks.any((task) => task == null)) return false;
+    for (final task in tasks.cast<AutomationTask>()) {
+      if (task.tabId != run.tabId || !task.deferred) return false;
+    }
+
+    for (final task in tasks.cast<AutomationTask>()) {
+      task.status = TaskStatus.queued;
+      task.response = null;
+      task.error = null;
+      task.attempts = 0;
+      task.iteration = 0;
+      task.iterationResponses.clear();
+      task.stopRequested = false;
+      task.submissionStarted = false;
+      task.submittedAt = null;
+      task.finishedAt = null;
+    }
+    run.currentRound = 1;
+    run.currentTaskIndex = 0;
+    run.completedRounds = 0;
+    run.delayPending = false;
+    run.nextMessageNotBefore = null;
+    run.stopRequested = false;
+    run.error = null;
+    run.status = QueueLoopStatus.queued;
     _notify();
     _scheduleQueueLoop(run);
     return true;

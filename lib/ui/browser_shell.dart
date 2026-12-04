@@ -224,6 +224,21 @@ class _BrowserShellState extends State<BrowserShell> {
     }
   }
 
+  Future<void> _restartQueueLoop(String runId) async {
+    try {
+      final restarted = await _queue.restartQueueLoop(runId);
+      if (restarted) {
+        _showNotice(
+          'Restarted the completed queue loop from the first message.',
+        );
+      } else {
+        _showNotice('This completed queue loop can no longer be restarted.');
+      }
+    } catch (error) {
+      _showNotice('Could not restart the queue loop: $error');
+    }
+  }
+
   void _startQueueLoop(String tabId) {
     final maxRounds = int.tryParse(_loopRoundsController.text.trim());
     if (maxRounds == null || maxRounds < 1) {
@@ -810,7 +825,7 @@ class _BrowserShellState extends State<BrowserShell> {
                             task.status == TaskStatus.interrupted,
                       )
                       .length;
-                  final run = _queue.queueLoopForTab(tabId);
+                  final run = _queue.latestQueueLoopForTab(tabId);
                   return Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
@@ -905,6 +920,39 @@ class _BrowserShellState extends State<BrowserShell> {
                             color: Color(0xFFE5B978),
                           ),
                         ),
+                      ] else if (run?.status == QueueLoopStatus.completed &&
+                          _loopMode) ...[
+                        const SizedBox(width: 8),
+                        Text(
+                          'Completed · ${run!.completedRounds}/${run.maxRounds} rounds',
+                          style: const TextStyle(
+                            fontSize: 11,
+                            color: Colors.white54,
+                          ),
+                        ),
+                        TextButton.icon(
+                          onPressed: () => _restartQueueLoop(run.id),
+                          icon: const Icon(Icons.replay, size: 14),
+                          label: const Text('Restart'),
+                          style: TextButton.styleFrom(
+                            visualDensity: VisualDensity.compact,
+                            padding: const EdgeInsets.symmetric(horizontal: 8),
+                            textStyle: const TextStyle(fontSize: 11),
+                          ),
+                        ),
+                        if (_queue.hasQueuedTasksForTab(tabId))
+                          TextButton.icon(
+                            onPressed: () => _startQueueLoop(tabId),
+                            icon: const Icon(Icons.play_arrow, size: 14),
+                            label: const Text('Start new'),
+                            style: TextButton.styleFrom(
+                              visualDensity: VisualDensity.compact,
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 8,
+                              ),
+                              textStyle: const TextStyle(fontSize: 11),
+                            ),
+                          ),
                       ] else if (_loopMode &&
                           _queue.hasQueuedTasksForTab(tabId))
                         TextButton.icon(
