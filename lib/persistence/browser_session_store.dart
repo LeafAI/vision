@@ -92,7 +92,8 @@ class BrowserSessionStore {
           (task) =>
               task.status == TaskStatus.completed ||
               task.status == TaskStatus.failed ||
-              task.status == TaskStatus.review,
+              task.status == TaskStatus.review ||
+              task.status == TaskStatus.stopped,
         )
         .toList();
     // Retain recent history for context handoff without allowing the session

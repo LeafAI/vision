@@ -733,38 +733,53 @@ class _BrowserShellState extends State<BrowserShell> {
                 itemCount: tasks.length,
                 itemBuilder: (context, index) {
                   final task = tasks[index];
-                  final (icon, color, label) = switch (task.status) {
-                    TaskStatus.queued => (
-                      Icons.schedule,
-                      Colors.white54,
-                      'Queued',
-                    ),
-                    TaskStatus.running => (
-                      Icons.sync,
-                      const Color(0xFF9BB3FF),
-                      'Running',
-                    ),
-                    TaskStatus.completed => (
-                      Icons.check_circle_outline,
-                      const Color(0xFF76C69A),
-                      'Done',
-                    ),
-                    TaskStatus.failed => (
-                      Icons.error_outline,
-                      const Color(0xFFE58A91),
-                      'Failed',
-                    ),
-                    TaskStatus.interrupted => (
-                      Icons.pause_circle_outline,
-                      const Color(0xFFE5B978),
-                      'Paused',
-                    ),
-                    TaskStatus.review => (
-                      Icons.fact_check_outlined,
-                      const Color(0xFFE5B978),
-                      'Review',
-                    ),
-                  };
+                  final (
+                    icon,
+                    color,
+                    label,
+                  ) = task.status == TaskStatus.running && task.stopRequested
+                      ? (
+                          Icons.hourglass_top,
+                          const Color(0xFFE5B978),
+                          'Stopping',
+                        )
+                      : switch (task.status) {
+                          TaskStatus.queued => (
+                            Icons.schedule,
+                            Colors.white54,
+                            'Queued',
+                          ),
+                          TaskStatus.running => (
+                            Icons.sync,
+                            const Color(0xFF9BB3FF),
+                            'Running',
+                          ),
+                          TaskStatus.completed => (
+                            Icons.check_circle_outline,
+                            const Color(0xFF76C69A),
+                            'Done',
+                          ),
+                          TaskStatus.failed => (
+                            Icons.error_outline,
+                            const Color(0xFFE58A91),
+                            'Failed',
+                          ),
+                          TaskStatus.interrupted => (
+                            Icons.pause_circle_outline,
+                            const Color(0xFFE5B978),
+                            'Paused',
+                          ),
+                          TaskStatus.review => (
+                            Icons.fact_check_outlined,
+                            const Color(0xFFE5B978),
+                            'Review',
+                          ),
+                          TaskStatus.stopped => (
+                            Icons.stop_circle_outlined,
+                            const Color(0xFFE5B978),
+                            'Stopped',
+                          ),
+                        };
                   return Padding(
                     padding: const EdgeInsets.symmetric(vertical: 3),
                     child: Row(
@@ -808,11 +823,30 @@ class _BrowserShellState extends State<BrowserShell> {
                           ),
                         if (task.status == TaskStatus.failed ||
                             task.status == TaskStatus.interrupted ||
-                            task.status == TaskStatus.review)
+                            task.status == TaskStatus.review ||
+                            task.status == TaskStatus.stopped)
                           IconButton(
                             onPressed: () => _queue.retry(task.id),
                             icon: const Icon(Icons.replay, size: 14),
                             tooltip: 'Retry instruction',
+                            visualDensity: VisualDensity.compact,
+                            constraints: const BoxConstraints.tightFor(
+                              width: 26,
+                              height: 26,
+                            ),
+                          ),
+                        if ((task.status == TaskStatus.queued ||
+                                task.status == TaskStatus.running) &&
+                            !task.stopRequested)
+                          IconButton(
+                            onPressed: () => _queue.stop(task.id),
+                            icon: const Icon(
+                              Icons.stop_circle_outlined,
+                              size: 14,
+                            ),
+                            tooltip: task.status == TaskStatus.running
+                                ? 'Stop after current response'
+                                : 'Stop queued instruction',
                             visualDensity: VisualDensity.compact,
                             constraints: const BoxConstraints.tightFor(
                               width: 26,

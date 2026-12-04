@@ -10,7 +10,7 @@ Vision is a Flutter desktop browser built around a simple idea: each browser tab
 - A JavaScript automation API for selector-based clicks, filling, reading text, waiting for elements, and evaluating page scripts.
 - JSON rules scoped to hosts, optional path prefixes, and page-load / before-prompt triggers.
 - FIFO prompt queues per tab; different tabs can execute independently.
-- Bounded loop tasks that send iterative follow-up prompts until DeepSeek explicitly marks the acceptance criteria complete, or the configured round limit is reached.
+- Bounded loop tasks that send iterative follow-up prompts until DeepSeek explicitly marks the acceptance criteria complete, or the configured round limit is reached; active tasks can be stopped after their current response.
 - Initial DeepSeek adapter for waiting on the composer, prompt submission, response-stability detection, context-limit detection, and new-session handoff.
 
 ## Requirements
@@ -27,7 +27,7 @@ flutter pub get
 flutter run -d macos
 ```
 
-On first use, sign in to DeepSeek in the browser tab. Add instructions in the lower queue panel. Prompts run sequentially for that tab; other tabs have independent queues. Switch **Loop** on to provide a goal and acceptance criteria, then choose 3, 5, or 10 rounds. Vision feeds each response into the next iteration and stops only when the assistant ends its response with `[[VISION_LOOP_DONE]]`; otherwise the task enters **Review** at the round limit. This is an LLM-driven browser conversation loop: it does not itself access local repositories, run shell commands or tests, or independently verify external acceptance criteria. For engineering workflows, ask the model to use tools available in that DeepSeek session and state the evidence it checked.
+On first use, sign in to DeepSeek in the browser tab. Add instructions in the lower queue panel. Prompts run sequentially for that tab; other tabs have independent queues. Switch **Loop** on to provide a goal and acceptance criteria, then choose 3, 5, or 10 rounds. Vision feeds each response into the next iteration and stops only when the assistant ends its response with `[[VISION_LOOP_DONE]]`; otherwise the task enters **Review** at the round limit. Use the stop control to cancel a queued instruction before submission or ask an active instruction/loop to stop after its current response; already-submitted prompts cannot be recalled. This is an LLM-driven browser conversation loop: it does not itself access local repositories, run shell commands or tests, or independently verify external acceptance criteria. For engineering workflows, ask the model to use tools available in that DeepSeek session and state the evidence it checked.
 
 ## Browser rules
 

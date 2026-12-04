@@ -65,7 +65,8 @@ void main() {
             )
             ..iteration = 2
             ..iterationResponses.addAll(['First pass', 'Second pass'])
-            ..status = TaskStatus.review;
+            ..status = TaskStatus.stopped
+            ..stopRequested = true;
 
       await store.save(
         BrowserSession(tabs: [tab], activeTabId: tab.id, tasks: [task]),
@@ -78,7 +79,8 @@ void main() {
       expect(saved.maxIterations, 4);
       expect(saved.iteration, 2);
       expect(saved.iterationResponses, ['First pass', 'Second pass']);
-      expect(saved.status, TaskStatus.review);
+      expect(saved.status, TaskStatus.stopped);
+      expect(saved.stopRequested, isTrue);
     });
 
     test(

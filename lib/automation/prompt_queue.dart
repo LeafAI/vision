@@ -9,7 +9,15 @@ abstract interface class PromptAdapter {
   Future<void> startNewSession(String tabId, {required String handoffNotes});
 }
 
-enum TaskStatus { queued, running, completed, failed, interrupted, review }
+enum TaskStatus {
+  queued,
+  running,
+  completed,
+  failed,
+  interrupted,
+  review,
+  stopped,
+}
 
 enum TaskMode { single, loop }
 
@@ -37,6 +45,7 @@ class AutomationTask {
   String? response;
   String? error;
   int attempts = 0;
+  bool stopRequested = false;
 
   Map<String, dynamic> toJson() => {
     'id': id,
@@ -52,6 +61,7 @@ class AutomationTask {
     'maxIterations': maxIterations,
     'iteration': iteration,
     'iterationResponses': iterationResponses,
+    'stopRequested': stopRequested,
   };
 
   factory AutomationTask.fromJson(Map<String, dynamic> json) {
@@ -90,6 +100,7 @@ class AutomationTask {
     task.response = json['response'] as String?;
     task.error = json['error'] as String?;
     task.attempts = (json['attempts'] as num?)?.toInt() ?? 0;
+    task.stopRequested = json['stopRequested'] == true;
     task.iteration = ((json['iteration'] as num?)?.toInt() ?? 0).clamp(
       0,
       task.maxIterations,
@@ -156,6 +167,7 @@ class PromptQueue extends ChangeNotifier {
         task.status = TaskStatus.interrupted;
         task.error =
             'The app closed before this instruction finished. Retry to submit it again.';
+        task.stopRequested = false;
       }
       _tasks.add(task);
       final taskId = RegExp(
@@ -213,10 +225,12 @@ class PromptQueue extends ChangeNotifier {
     if (task == null ||
         (task.status != TaskStatus.failed &&
             task.status != TaskStatus.interrupted &&
-            task.status != TaskStatus.review)) {
+            task.status != TaskStatus.review &&
+            task.status != TaskStatus.stopped)) {
       return false;
     }
     task.status = TaskStatus.queued;
+    task.stopRequested = false;
     task.error = null;
     task.response = null;
     if (task.mode == TaskMode.loop && task.iteration >= task.maxIterations) {
@@ -224,6 +238,32 @@ class PromptQueue extends ChangeNotifier {
       task.iterationResponses.clear();
     }
     _schedule(task);
+    _notify();
+    return true;
+  }
+
+  /// Stops a queued task immediately or asks an active task to stop after
+  /// its current website response has returned. A submitted prompt cannot be
+  /// recalled from the website.
+  bool stop(String taskId) {
+    AutomationTask? task;
+    for (final candidate in _tasks) {
+      if (candidate.id == taskId) {
+        task = candidate;
+        break;
+      }
+    }
+    if (task == null ||
+        (task.status != TaskStatus.queued &&
+            task.status != TaskStatus.running) ||
+        task.stopRequested) {
+      return false;
+    }
+    task.stopRequested = true;
+    if (task.status == TaskStatus.queued) {
+      task.status = TaskStatus.stopped;
+      task.error = 'Stopped before this instruction was submitted.';
+    }
     _notify();
     return true;
   }
@@ -304,6 +344,7 @@ class PromptQueue extends ChangeNotifier {
   }
 
   Future<void> _execute(AutomationTask task) async {
+    if (task.stopRequested || task.status == TaskStatus.stopped) return;
     task.status = TaskStatus.running;
     _notify();
     try {
@@ -316,6 +357,10 @@ class PromptQueue extends ChangeNotifier {
         );
       }
       await beforePrompt?.call(task.tabId);
+      if (task.stopRequested) {
+        _markStopped(task);
+        return;
+      }
       final currentUri = uriForTab(task.tabId);
       if (currentUri == null || currentUri.host != uri.host) {
         throw StateError(
@@ -324,18 +369,34 @@ class PromptQueue extends ChangeNotifier {
       }
       for (var attempt = 0; attempt < 2; attempt++) {
         task.attempts = attempt + 1;
-        if (await adapter.isContextLimitReached(task.tabId)) {
+        final contextLimitReached = await adapter.isContextLimitReached(
+          task.tabId,
+        );
+        if (task.stopRequested) {
+          _markStopped(task);
+          return;
+        }
+        if (contextLimitReached) {
           await adapter.startNewSession(
             task.tabId,
             handoffNotes: _buildHandoffNotes(task.tabId),
           );
+        }
+        if (task.stopRequested) {
+          _markStopped(task);
+          return;
         }
         try {
           if (task.mode == TaskMode.loop) {
             await _executeLoopIteration(adapter, task);
           } else {
             task.response = await adapter.runPrompt(task.tabId, task.prompt);
-            task.status = TaskStatus.completed;
+            if (task.stopRequested) {
+              _markStopped(task);
+            } else {
+              task.status = TaskStatus.completed;
+              task.stopRequested = false;
+            }
           }
           _notify();
           return;
@@ -351,8 +412,14 @@ class PromptQueue extends ChangeNotifier {
         'The prompt could not be completed after session rollover.',
       );
     } catch (error) {
-      task.error = error.toString();
-      task.status = TaskStatus.failed;
+      if (task.stopRequested) {
+        task.status = TaskStatus.stopped;
+        task.error =
+            'Stop requested; the current website operation ended with: $error';
+      } else {
+        task.error = error.toString();
+        task.status = TaskStatus.failed;
+      }
     } finally {
       _notify();
     }
@@ -363,6 +430,10 @@ class PromptQueue extends ChangeNotifier {
     AutomationTask task,
   ) async {
     while (task.iteration < task.maxIterations) {
+      if (task.stopRequested) {
+        _markStopped(task);
+        return;
+      }
       task.iteration++;
       task.attempts++;
       final prompt = _buildLoopPrompt(task);
@@ -370,10 +441,18 @@ class PromptQueue extends ChangeNotifier {
       try {
         response = await adapter.runPrompt(task.tabId, prompt);
       } on ContextLimitReachedException {
+        if (task.stopRequested) {
+          _markStopped(task);
+          return;
+        }
         await adapter.startNewSession(
           task.tabId,
           handoffNotes: _buildHandoffNotes(task.tabId),
         );
+        if (task.stopRequested) {
+          _markStopped(task);
+          return;
+        }
         try {
           response = await adapter.runPrompt(task.tabId, prompt);
         } on ContextLimitReachedException {
@@ -386,6 +465,11 @@ class PromptQueue extends ChangeNotifier {
       if (response.trimRight().endsWith('[[VISION_LOOP_DONE]]')) {
         task.response = response.replaceAll('[[VISION_LOOP_DONE]]', '').trim();
         task.status = TaskStatus.completed;
+        task.stopRequested = false;
+        return;
+      }
+      if (task.stopRequested) {
+        _markStopped(task);
         return;
       }
       if (task.iteration == task.maxIterations) {
@@ -395,6 +479,12 @@ class PromptQueue extends ChangeNotifier {
         return;
       }
     }
+  }
+
+  void _markStopped(AutomationTask task) {
+    task.status = TaskStatus.stopped;
+    task.error =
+        'Stopped at the user’s request. Any prompt already sent to the website cannot be recalled.';
   }
 
   String _buildLoopPrompt(AutomationTask task) {
