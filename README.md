@@ -64,3 +64,17 @@ The cross-platform WebView dependency is an actively maintained community fork o
 - Context handoff currently carries a bounded history of completed prompts and responses. It is not yet an LLM-generated semantic summary.
 - Tabs and queued tasks are not yet restored after application restart. Durable queue recovery, per-site permission policies, downloads, and richer rule management are follow-up work.
 - Response completion uses assistant DOM text and a stability window. Validate it against live DeepSeek sessions before unattended use.
+
+## Build a macOS installer
+
+Vision can be packaged as a standard macOS installer package, following the same component-package layout used by Leaf Commander. The installer places `Vision.app` in `/Applications`.
+
+Requirements: Flutter 3.47.4 (or compatible), a full Xcode installation, and the `pkgbuild` tool. When multiple Xcode versions are installed, the Makefile selects an `/Applications/Xcode*.app` installation automatically; override `DEVELOPER_DIR` to choose another one.
+
+```bash
+make pkg
+```
+
+The output is `dist/vision_1.0.0_darwin.pkg` (the version is read from `pubspec.yaml`). The app bundle targets macOS 12.0 or newer. Inspect it with `make verify`, or install it with `make install`. To build only the Release app bundle, run `make macos`.
+
+The package is currently unsigned, matching the local-development package workflow used by Commander. It is suitable for local testing but is not a Developer ID–signed or notarized public release.
