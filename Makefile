@@ -37,8 +37,8 @@ check-env:
 
 macos: check-env
 	@echo "Building $(APP_NAME).app ($(VERSION)+$(BUILD_NUMBER)) with Flutter..."
-	@cd "$(PROJECT_DIR)" && DEVELOPER_DIR="$(DEVELOPER_DIR)" "$(FLUTTER)" pub get --enforce-lockfile
-	@cd "$(PROJECT_DIR)" && DEVELOPER_DIR="$(DEVELOPER_DIR)" "$(FLUTTER)" build macos --release --build-name="$(VERSION)" --build-number="$(BUILD_NUMBER)"
+	@umask 022; cd "$(PROJECT_DIR)" && DEVELOPER_DIR="$(DEVELOPER_DIR)" "$(FLUTTER)" pub get --enforce-lockfile
+	@umask 022; cd "$(PROJECT_DIR)" && DEVELOPER_DIR="$(DEVELOPER_DIR)" "$(FLUTTER)" build macos --release --build-name="$(VERSION)" --build-number="$(BUILD_NUMBER)"
 	@test -d "$(APP_BUNDLE)" || { echo "Expected app bundle not found: $(APP_BUNDLE)" >&2; exit 1; }
 	@echo "✓ App: $(APP_BUNDLE)"
 
@@ -47,6 +47,9 @@ pkg: macos
 	@rm -rf "$(PKG_ROOT)"
 	@mkdir -p "$(PKG_ROOT)/Applications" "$(PKG_DIR)"
 	@ditto --noqtn "$(APP_BUNDLE)" "$(PKG_ROOT)/Applications/$(APP_NAME).app"
+	# CI/runner shells may use umask 077; app bundles must remain readable by
+	# the logged-in user after Installer applies recommended ownership (root).
+	@chmod -R a+rX "$(PKG_ROOT)"
 	@bundle_id=$$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$(PKG_ROOT)/Applications/$(APP_NAME).app/Contents/Info.plist"); \
 	  test "$$bundle_id" = "$(BUNDLE_IDENTIFIER)" || { echo "Bundle identifier mismatch: expected $(BUNDLE_IDENTIFIER), got $$bundle_id" >&2; exit 1; }
 	@/usr/bin/pkgbuild --root "$(PKG_ROOT)" \
@@ -70,6 +73,10 @@ verify: pkg
 	    *) echo "Package signature validation failed (exit $${signature_status:-0})." >&2; exit 1 ;; \
 	  esac
 	@codesign --verify --deep --strict "$(PKG_ROOT)/Applications/$(APP_NAME).app"
+	@bad_dir=$$(find "$(PKG_ROOT)/Applications/$(APP_NAME).app" -type d ! -perm -0005 -print -quit); \
+	  test -z "$$bad_dir" || { echo "App directory is not accessible to standard users: $$bad_dir" >&2; exit 1; }
+	@bad_file=$$(find "$(PKG_ROOT)/Applications/$(APP_NAME).app" -type f ! -perm -0004 -print -quit); \
+	  test -z "$$bad_file" || { echo "App file is not readable by standard users: $$bad_file" >&2; exit 1; }
 	@pkgutil --payload-files "$(PKG_FILE)" | grep -E '(^|/)Applications/$(APP_NAME)\.app/Contents/Info\.plist$$' >/dev/null
 	@tmp_dir=$$(mktemp -d); \
 	  trap 'rm -rf "$$tmp_dir"' EXIT; \
