@@ -186,6 +186,84 @@ void main() {
       );
     });
 
+    test('stops a queued task before it is submitted', () async {
+      final gate = Completer<void>();
+      adapter.gate = gate;
+      final active = queue.enqueue('tab-1', 'active prompt');
+      final queued = queue.enqueue('tab-1', 'queued prompt');
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+
+      expect(queue.stop(queued.id), isTrue);
+      expect(queued.status, TaskStatus.stopped);
+      gate.complete();
+      await queue.waitForIdle('tab-1');
+
+      expect(active.status, TaskStatus.completed);
+      expect(queued.status, TaskStatus.stopped);
+      expect(adapter.received, hasLength(1));
+      expect(queue.retry(queued.id), isTrue);
+      await queue.waitForIdle('tab-1');
+      expect(queued.status, TaskStatus.completed);
+    });
+
+    test('stops during before-prompt rules without submitting', () async {
+      final gate = Completer<void>();
+      final guarded = PromptQueue(
+        adapterForTab: (_) => adapter,
+        uriForTab: (_) => Uri.parse('https://chat.deepseek.com/'),
+        beforePrompt: (_) => gate.future,
+      );
+      addTearDown(guarded.dispose);
+      final task = guarded.enqueue('tab-1', 'wait for setup');
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+
+      expect(task.status, TaskStatus.running);
+      expect(guarded.stop(task.id), isTrue);
+      gate.complete();
+      await guarded.waitForIdle('tab-1');
+
+      expect(task.status, TaskStatus.stopped);
+      expect(adapter.received, isEmpty);
+    });
+
+    test('stops a running loop after its current response', () async {
+      final gate = Completer<void>();
+      adapter.gate = gate;
+      adapter.scriptedResponses.addAll(['First response', 'Must not be sent']);
+      final task = queue.enqueueLoop(
+        'tab-1',
+        'Build the feature',
+        acceptanceCriteria: 'All requirements are satisfied',
+        maxIterations: 5,
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(task.status, TaskStatus.running);
+      expect(queue.stop(task.id), isTrue);
+      expect(task.stopRequested, isTrue);
+      gate.complete();
+      await queue.waitForIdle('tab-1');
+
+      expect(task.status, TaskStatus.stopped);
+      expect(task.iteration, 1);
+      expect(task.response, 'First response');
+      expect(adapter.received, hasLength(1));
+      expect(queue.stop(task.id), isFalse);
+    });
+
+    test('stops a single prompt after its current response', () async {
+      final gate = Completer<void>();
+      adapter.gate = gate;
+      final task = queue.enqueue('tab-1', 'one instruction');
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+
+      expect(queue.stop(task.id), isTrue);
+      gate.complete();
+      await queue.waitForIdle('tab-1');
+
+      expect(task.status, TaskStatus.stopped);
+      expect(task.response, 'generic response');
+    });
+
     test('allows independent tabs to execute concurrently', () async {
       final gate = Completer<void>();
       adapter.gate = gate;
