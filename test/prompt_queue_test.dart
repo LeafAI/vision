@@ -80,6 +80,28 @@ void main() {
       expect(second.status, TaskStatus.completed);
     });
 
+    test('applies the configured interval to one-shot FIFO messages', () async {
+      final first = queue.enqueue('tab-1', 'First one-shot');
+      final second = queue.enqueue(
+        'tab-1',
+        'Second one-shot',
+        intervalSeconds: 1,
+      );
+      await queue.waitForIdle('tab-1');
+
+      expect(first.status, TaskStatus.completed);
+      expect(second.status, TaskStatus.completed);
+      expect(second.delayBeforeSendSeconds, 1);
+      expect(
+        adapter.receivedAt[1].difference(adapter.receivedAt[0]),
+        greaterThanOrEqualTo(const Duration(milliseconds: 900)),
+      );
+      expect(
+        AutomationTask.fromJson(second.toJson()).delayBeforeSendSeconds,
+        1,
+      );
+    });
+
     test(
       'rolls over a full context before retrying the current task',
       () async {
@@ -202,6 +224,7 @@ void main() {
         await queue.waitForIdle('tab-1');
 
         expect(run.status, QueueLoopStatus.paused);
+        expect(run.delayPending, isTrue);
         expect(second.status, TaskStatus.queued);
         expect(adapter.received, hasLength(1));
         expect(await queue.resumeQueueLoop(run.id), isTrue);

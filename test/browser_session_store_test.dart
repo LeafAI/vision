@@ -32,6 +32,7 @@ void main() {
         id: 'tab-3-task-2',
         tabId: 'tab-3',
         prompt: 'compare it with prior work',
+        delayBeforeSendSeconds: 4,
       );
 
       await store.save(
@@ -49,6 +50,7 @@ void main() {
       expect(restored.tasks, hasLength(2));
       expect(restored.tasks.first.response, completed.response);
       expect(restored.tasks.last.status, TaskStatus.queued);
+      expect(restored.tasks.last.delayBeforeSendSeconds, 4);
     });
 
     test('persists whole-queue loop configuration and progress', () async {
@@ -77,6 +79,7 @@ void main() {
             ..currentRound = 2
             ..currentTaskIndex = 1
             ..completedRounds = 1
+            ..delayPending = true
             ..status = QueueLoopStatus.running;
 
       await store.save(
@@ -96,6 +99,7 @@ void main() {
       expect(saved.currentRound, 2);
       expect(saved.currentTaskIndex, 1);
       expect(saved.completedRounds, 1);
+      expect(saved.delayPending, isTrue);
       expect(saved.status, QueueLoopStatus.running);
       expect(restored.tasks.every((task) => task.deferred), isTrue);
     });

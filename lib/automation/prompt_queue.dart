@@ -57,6 +57,7 @@ class QueueLoopRun {
   int currentRound = 1;
   int currentTaskIndex = 0;
   int completedRounds = 0;
+  bool delayPending = false;
   QueueLoopStatus status = QueueLoopStatus.queued;
   bool stopRequested = false;
   String? error;
@@ -71,6 +72,7 @@ class QueueLoopRun {
     'currentRound': currentRound,
     'currentTaskIndex': currentTaskIndex,
     'completedRounds': completedRounds,
+    'delayPending': delayPending,
     'status': status.name,
     'stopRequested': stopRequested,
     'error': error,
@@ -116,6 +118,7 @@ class QueueLoopRun {
       orElse: () => QueueLoopStatus.queued,
     );
     run.stopRequested = json['stopRequested'] == true;
+    run.delayPending = json['delayPending'] == true;
     run.error = json['error'] as String?;
     return run;
   }
@@ -131,6 +134,7 @@ class AutomationTask {
     this.acceptanceCriteria = '',
     this.maxIterations = 5,
     this.deferred = false,
+    this.delayBeforeSendSeconds = 0,
   }) : createdAt = createdAt ?? DateTime.now();
 
   final String id;
@@ -141,6 +145,7 @@ class AutomationTask {
   final String acceptanceCriteria;
   final int maxIterations;
   final bool deferred;
+  final int delayBeforeSendSeconds;
   int iteration = 0;
   final List<String> iterationResponses = [];
   TaskStatus status = TaskStatus.queued;
@@ -167,6 +172,7 @@ class AutomationTask {
     'stopRequested': stopRequested,
     'submissionStarted': submissionStarted,
     'deferred': deferred,
+    'delayBeforeSendSeconds': delayBeforeSendSeconds,
   };
 
   factory AutomationTask.fromJson(Map<String, dynamic> json) {
@@ -200,6 +206,10 @@ class AutomationTask {
         20,
       ),
       deferred: json['deferred'] == true,
+      delayBeforeSendSeconds: _nonNegativeOrDefault(
+        (json['delayBeforeSendSeconds'] as num?)?.toInt(),
+        0,
+      ),
     );
     final status = TaskStatus.values.where((value) => value.name == statusName);
     task.status = status.isEmpty ? TaskStatus.queued : status.first;
@@ -473,7 +483,18 @@ class PromptQueue extends ChangeNotifier {
     return true;
   }
 
-  AutomationTask enqueue(String tabId, String prompt) {
+  AutomationTask enqueue(
+    String tabId,
+    String prompt, {
+    int intervalSeconds = 0,
+  }) {
+    if (intervalSeconds < 0) {
+      throw ArgumentError.value(
+        intervalSeconds,
+        'intervalSeconds',
+        'Must be zero or a positive whole number.',
+      );
+    }
     final trimmed = prompt.trim();
     if (trimmed.isEmpty) {
       throw ArgumentError.value(prompt, 'prompt', 'Cannot be empty');
@@ -484,6 +505,7 @@ class PromptQueue extends ChangeNotifier {
       id: '$tabId-task-$counter',
       tabId: tabId,
       prompt: trimmed,
+      delayBeforeSendSeconds: intervalSeconds,
     );
     _tasks.add(task);
     _notify();
@@ -720,6 +742,17 @@ class PromptQueue extends ChangeNotifier {
         final startIndex = round == firstRound ? run.currentTaskIndex : 0;
         run.currentRound = round;
         for (var index = startIndex; index < run.taskIds.length; index++) {
+          if (run.delayPending && run.intervalSeconds > 0) {
+            final shouldContinue = await _waitBeforeNextMessage(run);
+            if (!shouldContinue) {
+              run.stopRequested = false;
+              run.status = QueueLoopStatus.paused;
+              run.error = 'Queue loop paused during the inter-message delay.';
+              return;
+            }
+            run.delayPending = false;
+            _notify();
+          }
           if (run.stopRequested) {
             run.stopRequested = false;
             run.status = QueueLoopStatus.paused;
@@ -785,23 +818,15 @@ class PromptQueue extends ChangeNotifier {
             task.iterationResponses.removeAt(0);
           }
           run.currentTaskIndex = index + 1;
+          final isLastMessage =
+              round == run.maxRounds && index == run.taskIds.length - 1;
+          run.delayPending = !isLastMessage && run.intervalSeconds > 0;
           _notify();
           if (run.stopRequested) {
             run.stopRequested = false;
             run.status = QueueLoopStatus.paused;
             run.error = 'Queue loop paused at the user’s request.';
             return;
-          }
-          final isLastMessage =
-              round == run.maxRounds && index == run.taskIds.length - 1;
-          if (!isLastMessage && run.intervalSeconds > 0) {
-            final shouldContinue = await _waitBeforeNextMessage(run);
-            if (!shouldContinue) {
-              run.stopRequested = false;
-              run.status = QueueLoopStatus.paused;
-              run.error = 'Queue loop paused during the inter-message delay.';
-              return;
-            }
           }
         }
         run.completedRounds = round;
@@ -879,8 +904,15 @@ class PromptQueue extends ChangeNotifier {
 
   void _schedule(AutomationTask task) {
     if (!_scheduledTaskIds.add(task.id)) return;
+    final hadPrevious = _tails.containsKey(task.tabId);
     final previous = _tails[task.tabId] ?? Future<void>.value();
-    final run = previous.then((_) => _execute(task));
+    final run = previous.then((_) async {
+      if (hadPrevious && task.delayBeforeSendSeconds > 0) {
+        final shouldSend = await _waitBeforeStandaloneTask(task);
+        if (!shouldSend) return;
+      }
+      await _execute(task);
+    });
     late final Future<void> tracked;
     tracked = run.whenComplete(() {
       _scheduledTaskIds.remove(task.id);
@@ -888,6 +920,21 @@ class PromptQueue extends ChangeNotifier {
       _notify();
     });
     _tails[task.tabId] = tracked;
+  }
+
+  Future<bool> _waitBeforeStandaloneTask(AutomationTask task) async {
+    final deadline = DateTime.now().add(
+      Duration(seconds: task.delayBeforeSendSeconds),
+    );
+    const pollInterval = Duration(milliseconds: 100);
+    while (!task.stopRequested && task.status != TaskStatus.stopped) {
+      final remaining = deadline.difference(DateTime.now());
+      if (remaining <= Duration.zero) return true;
+      await Future<void>.delayed(
+        remaining < pollInterval ? remaining : pollInterval,
+      );
+    }
+    return false;
   }
 
   Future<void> waitForIdle(String tabId) async {

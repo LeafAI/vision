@@ -193,7 +193,16 @@ class _BrowserShellState extends State<BrowserShell> {
       if (_loopMode) {
         _queue.enqueueDeferred(tab.id, prompt);
       } else {
-        _queue.enqueue(tab.id, prompt);
+        final intervalSeconds = int.tryParse(
+          _loopIntervalController.text.trim(),
+        );
+        if (intervalSeconds == null || intervalSeconds < 0) {
+          _showNotice(
+            'Enter zero or a positive whole number for the message interval.',
+          );
+          return;
+        }
+        _queue.enqueue(tab.id, prompt, intervalSeconds: intervalSeconds);
       }
       _promptController.clear();
       FocusScope.of(context).unfocus();
@@ -753,33 +762,37 @@ class _BrowserShellState extends State<BrowserShell> {
                     ),
                   ),
                 ),
-                const SizedBox(width: 8),
-                const Text(
+              ],
+              const SizedBox(width: 8),
+              const Tooltip(
+                message:
+                    'Wait this many seconds between queued messages in either mode.',
+                child: Text(
                   'Delay (s)',
                   style: TextStyle(fontSize: 11, color: Colors.white70),
                 ),
-                const SizedBox(width: 5),
-                SizedBox(
-                  width: 56,
-                  child: TextField(
-                    controller: _loopIntervalController,
-                    keyboardType: TextInputType.number,
-                    inputFormatters: [FilteringTextInputFormatter.digitsOnly],
-                    textAlign: TextAlign.center,
-                    style: const TextStyle(fontSize: 12, color: Colors.white),
-                    decoration: const InputDecoration(
-                      hintText: '0',
-                      hintStyle: TextStyle(color: Colors.white38),
-                      isDense: true,
-                      contentPadding: EdgeInsets.symmetric(
-                        horizontal: 7,
-                        vertical: 8,
-                      ),
-                      border: OutlineInputBorder(),
+              ),
+              const SizedBox(width: 5),
+              SizedBox(
+                width: 56,
+                child: TextField(
+                  controller: _loopIntervalController,
+                  keyboardType: TextInputType.number,
+                  inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(fontSize: 12, color: Colors.white),
+                  decoration: const InputDecoration(
+                    hintText: '0',
+                    hintStyle: TextStyle(color: Colors.white38),
+                    isDense: true,
+                    contentPadding: EdgeInsets.symmetric(
+                      horizontal: 7,
+                      vertical: 8,
                     ),
+                    border: OutlineInputBorder(),
                   ),
                 ),
-              ],
+              ),
               const Spacer(),
               AnimatedBuilder(
                 animation: Listenable.merge([_tabs, _queue]),
