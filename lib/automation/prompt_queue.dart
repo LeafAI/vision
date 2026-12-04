@@ -66,6 +66,20 @@ class AutomationTask {
     task.response = json['response'] as String?;
     task.error = json['error'] as String?;
     task.attempts = (json['attempts'] as num?)?.toInt() ?? 0;
+
+    // Older macOS builds could submit the prompt, then fail while converting
+    // WKWebView's JavaScript Number (bridged as double) to int. Preserve these
+    // tasks as interrupted so the user checks the conversation before retrying.
+    if (task.status == TaskStatus.failed &&
+        task.response == null &&
+        task.error?.contains(
+              "type 'double' is not a subtype of type 'int?' in type cast",
+            ) ==
+            true) {
+      task.status = TaskStatus.interrupted;
+      task.error =
+          'This prompt may already have been sent, but Vision could not read the response. Check the DeepSeek conversation before retrying to avoid a duplicate.';
+    }
     return task;
   }
 }

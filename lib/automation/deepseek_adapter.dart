@@ -3,6 +3,7 @@ import 'dart:convert';
 
 import 'browser_automation_service.dart';
 import 'prompt_queue.dart';
+import 'webview_value.dart';
 
 /// DeepSeek's DOM contract is isolated here so UI changes do not affect the
 /// browser, queue, or rule engine. Selectors intentionally have fallbacks.
@@ -102,7 +103,7 @@ class DeepSeekAdapter implements PromptAdapter {
     required String handoffNotes,
   }) async {
     final previous = await _readAssistantSnapshot(tabId);
-    final previousCount = previous['assistantCount'] as int? ?? 0;
+    final previousCount = webViewInteger(previous['assistantCount']);
     final result = await _automation.evaluate(tabId, r'''
       (() => {
         const controls = [...document.querySelectorAll('button, a, [role="button"]')];
@@ -131,7 +132,7 @@ class DeepSeekAdapter implements PromptAdapter {
     while (DateTime.now().isBefore(deadline)) {
       await Future<void>.delayed(const Duration(milliseconds: 300));
       final state = await _readResponseState(tabId);
-      final count = state['assistantCount'] as int? ?? 0;
+      final count = webViewInteger(state['assistantCount']);
       final text = state['assistantText'] as String? ?? '';
       if (count == 0 || text.isEmpty) {
         emptySince ??= DateTime.now();
@@ -227,7 +228,7 @@ class DeepSeekAdapter implements PromptAdapter {
     Map<String, dynamic> previous,
   ) async {
     final previousText = previous['assistantText'] as String? ?? '';
-    final previousCount = previous['assistantCount'] as int? ?? 0;
+    final previousCount = webViewInteger(previous['assistantCount']);
     final deadline = DateTime.now().add(responseTimeout);
     var sawBusy = false;
     DateTime? lastChange;
@@ -241,7 +242,7 @@ class DeepSeekAdapter implements PromptAdapter {
       }
       final busy = state['busy'] == true;
       final current = state['assistantText'] as String? ?? '';
-      final currentCount = state['assistantCount'] as int? ?? 0;
+      final currentCount = webViewInteger(state['assistantCount']);
       if (busy) sawBusy = true;
       if (current != lastText || currentCount != lastCount) {
         lastText = current;

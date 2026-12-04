@@ -76,6 +76,38 @@ void main() {
     );
 
     test(
+      'migrates WebView number-cast failures to interrupted to prevent duplicates',
+      () async {
+        final store = BrowserSessionStore();
+        final tab = BrowserTab(
+          id: 'tab-1',
+          url: 'https://chat.deepseek.com/a/chat/example',
+        );
+        final task =
+            AutomationTask(
+                id: 'tab-1-task-1',
+                tabId: 'tab-1',
+                prompt: 'continue the analysis',
+              )
+              ..status = TaskStatus.failed
+              ..error =
+                  "type 'double' is not a subtype of type 'int?' in type cast";
+
+        await store.save(
+          BrowserSession(tabs: [tab], activeTabId: tab.id, tasks: [task]),
+        );
+        final restored = await store.load();
+
+        expect(restored!.tasks.single.status, TaskStatus.interrupted);
+        expect(
+          restored.tasks.single.error,
+          contains('may already have been sent'),
+        );
+        expect(restored.tasks.single.error, contains('avoid a duplicate'));
+      },
+    );
+
+    test(
       'retains at most 50 completed tasks but never trims pending work',
       () async {
         final store = BrowserSessionStore();
