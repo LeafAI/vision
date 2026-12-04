@@ -77,6 +77,11 @@ verify: pkg
 	  test -z "$$bad_dir" || { echo "App directory is not accessible to standard users: $$bad_dir" >&2; exit 1; }
 	@bad_file=$$(find "$(PKG_ROOT)/Applications/$(APP_NAME).app" -type f ! -perm -0004 -print -quit); \
 	  test -z "$$bad_file" || { echo "App file is not readable by standard users: $$bad_file" >&2; exit 1; }
+	@tmp_entitlements=$$(mktemp); \
+	  trap 'rm -f "$$tmp_entitlements"' EXIT; \
+	  codesign -d --entitlements :- "$(PKG_ROOT)/Applications/$(APP_NAME).app" > "$$tmp_entitlements" 2>/dev/null; \
+	  entitlement=$$(/usr/libexec/PlistBuddy -c 'Print :com.apple.security.network.client' "$$tmp_entitlements"); \
+	  test "$$entitlement" = "true" || { echo "App Sandbox outbound network entitlement is missing." >&2; exit 1; }
 	@pkgutil --payload-files "$(PKG_FILE)" | grep -E '(^|/)Applications/$(APP_NAME)\.app/Contents/Info\.plist$$' >/dev/null
 	@tmp_dir=$$(mktemp -d); \
 	  trap 'rm -rf "$$tmp_dir"' EXIT; \
